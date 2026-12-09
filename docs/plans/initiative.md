@@ -1,0 +1,1029 @@
+# SwiftInfer Initiative Plan
+
+**An educational LLM inference engine in Swift and Metal: GGUF loading, KV cache, and Mixture-of-Experts.**
+
+| | |
+| --- | --- |
+| Status | **Accepted; implementation under way** (started 2026-12-09, one commit per milestone). The [progress tracker](#progress-tracker) is the source of truth. |
+| Date | 2026-12-09 |
+| Reference course | [`vendors/inference-school`](../../vendors/inference-school/README.md), Apache-2.0, submodule revision `c878357a8ca863b45c0b2f817d74656b6bedce29` |
+| Target machine | Apple M2 Max, 32 GB, macOS 26.6.2, Swift 6.4, **Command Line Tools only (no Xcode)** |
+
+**Evidence tags.** Claims in this document carry one of these tags so you can tell what was checked and what was not.
+
+| Tag | Meaning |
+| --- | --- |
+| `[local]` | Measured or run on this Mac on 2026-12-09 with a throwaway probe outside the repo. |
+| `[source]` | Read from an upstream spec or source on 2026-12-09: ggml `docs/gguf.md`, llama.cpp `master`, the OpenAI OpenAPI spec, openai-python, IETF RFCs, the models' `tokenizer_config.json`. |
+| `[header]` | Read from the real GGUF header of a pinned model file (see [Appendix A](#appendix-a-pinned-artifacts-and-known-answer-values)). |
+| `[assumed]` | Not verified. The milestone named next to it must verify it before relying on it. |
+
+## Progress tracker
+
+- [ ] **M0** Skeleton and toolchain
+- [ ] **M1** GGUF reader and `inspect`
+- [ ] **M2** Tensor formats and CPU dequantization
+- [ ] **M3** Tokenizer
+- [ ] **M4** Dense model on CPU: KV cache, sampling, `generate`
+- [ ] **M5** Metal dense backend
+- [ ] **M6** KV-cache hardening, ablation, and `chat`
+- [ ] **M7** MoE on CPU
+- [ ] **M8** MoE on Metal  ← **cut line: the original request is fully met here**
+- [ ] **M9** Performance and quantization breadth
+- [ ] **M10** Docs and capstone report
+- [ ] **M11** HTTP server and Chat Completions · *extension, revision 2*
+- [ ] **M12** Responses API · *extension, revision 2*
+
+---
+
+## 1. Goal
+
+Build a complete, runnable LLM inference engine in **Swift and Metal**, guided by the Inference School course, that:
+
+1. loads a **GGUF** file directly, with no conversion step;
+2. performs **basic autoregressive inference**: prompt text, tokens, prefill, decode loop, text;
+3. keeps a **KV cache**, so each new token reads cached keys and values instead of recomputing the whole prefix;
+4. supports **Mixture-of-Experts (MoE)** feed-forward layers;
+5. stays **small, readable and educational**, with **zero third-party dependencies** (Foundation and Metal only).
+
+Every capability is built twice: a readable Swift **CPU reference** (the oracle) and a **Metal** kernel. The two must agree before a milestone closes. This is the course's own method: CPU oracle first, then Metal; predict, measure, explain.
+
+### Initiative-level acceptance (v1 is done at M8)
+
+1. `swiftinfer generate` runs **SmolLM2-135M Q8_0** (dense) and **OLMoE-1B-7B Q8_0** (MoE) end to end on Metal from a fresh clone and produces coherent text.
+2. The KV cache is on by default. Cached logits equal full-recompute logits within tolerance, the cache budget is printed, and an ablation flag shows the cost without it.
+3. MoE routing is observable (`--trace-moe`) and matches the CPU oracle exactly on selected experts.
+4. `Package.swift` declares **no dependencies**, and a script enforces that `Sources/` imports only `Foundation` and `Metal`.
+5. Every kernel has a CPU oracle and a parity test. Every convention in [section 4.3](#43-convention-ledger-where-gguf-differs-from-the-course) has a named test.
+
+**Extension (revision 2, after the cut line).** An OpenAI-compatible HTTP server, `swiftinfer serve`, exposing `POST /v1/chat/completions` (M11) and `POST /v1/responses` (M12). It is **not** one of the five acceptance items, so the M8 cut line is unchanged. Its own exit criteria are in section 9.
+
+## 2. Scope
+
+| | Supported |
+| --- | --- |
+| **v1 (M0 to M8)** | Apple Silicon, macOS 15+. GGUF v3 little-endian. Architectures `llama` (dense, GQA, tied or untied LM head) and `olmoe` (MoE). Tensor types F32, F16, BF16, **Q8_0**. GPT-2-style byte-level BPE tokenizer with pre-tokenizers `olmo`/`gpt-2` and `smollm`. Batch size 1. Greedy, temperature, top-k, top-p sampling with a seed. F32 KV cache. CPU oracle and Metal backends. CLI. |
+| **Later (M9, optional)** | **Q4_0 and Q6_K** (needed to run the 3.7 GiB OLMoE file, see C10), simdgroup-optimized kernels with a roofline report, F16 KV cache, batched prefill. Stretch: Q4_K/Q5_K, `qwen2` and `qwen3moe` architectures, SentencePiece tokenizer. |
+| **Server (M11, M12)** | One loaded model, one generation at a time, text only: `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/responses`, each with JSON and SSE streaming. Loopback by default, optional bearer key. Optional stretch: stateful Responses (`previous_response_id`). |
+| **Not planned** | Training or fine-tuning. Batching, continuous batching, speculative decoding (course prototypes P045 and P046 stay course-only). Paged, ring or quantized KV caches (P026 to P028). Jinja chat templates. Multimodal. Non-Apple GPUs. Big-endian GGUF. IQ and ternary quant types. Matching llama.cpp's speed or feature set. In the server: tool or function calling, structured outputs (`response_format`), logprobs, embeddings, image or audio input, `n > 1`, concurrent generation, TLS, CORS, rate limits or accounts. Requests that use them get an explicit HTTP 400, never a silent ignore. |
+
+---
+
+## 3. What the course gives us, and what it does not
+
+The course builds a complete engine in 47 lessons, but it deliberately stops short of a real model. Its capstone ([P047]) runs generation on the **CPU** and uses Metal only as a "verification slice" for fused QKV and RoPE.
+
+| Need | Course lesson | We reuse | Gap we must close |
+| --- | --- | --- | --- |
+| Dot, GEMV, GEMM | [P001], [P004], [P005] | Kernel structure; CPU-oracle-first workflow | Block-quantized weight inputs; simdgroup reductions; no per-call buffers |
+| RMSNorm, SwiGLU, softmax | [P008], [P009], [P010] | Formulas; direct-gamma convention | QK-norm variants |
+| Embedding, tied output | [P013] | Semantics | Quantized row gather; `output.weight` may be absent |
+| RoPE | [P015] | Math | NEOX pairing, partial rotary, `freq_base` from metadata |
+| GQA and cached attention | [P018], [P023] | Head mapping; append-then-attend contract | Efficient per-head kernel; device-resident cache |
+| KV cache | [P022] to [P025] | Budget formula `2 L T Hkv dh b`; invariants | Device buffers, context limits, prefix reuse, ablation |
+| Quantization | [P029] to [P034] | Mindset: producer and consumer conventions must match; error metrics | GGUF block formats differ from the course format (C3, C4) |
+| Block assembly, prefill, decode | [P035], [P039], [P040] | Pre-norm order; state machine; session | MoE branch; architecture variants |
+| Weight loading | [P036] | Trust-boundary discipline; corruption matrix | GGUF itself; mmap; 3-D tensors |
+| Tokenizer | [P037] | Round-trip contract; leftmost tie-break | Real vocabulary; pre-tokenizer regexes; special tokens; byte-to-unicode map |
+| Sampling | [P038] | Fixed policy order; seeded draw | Almost nothing; reuse the design |
+| Memory planning | [P041] | Arena idea | Static scratch buffers for Metal |
+| Parity | [P042] | Named captures; first-divergence report | Captures from GPU buffers; an external reference |
+| Profiling, roofline | [P006], [P044] | Prefill/decode split; bytes-per-token thinking | GPU timing; per-token byte accounting |
+| **MoE** | **none** | none | **The whole topic.** `grep` finds no occurrence of "MoE" or "expert" in the course `[local]`. |
+| **HTTP and OpenAI API** | **none** | none | **The whole topic.** `grep` finds no `openai`, `chat/completions`, `URLSession` or `NWListener` in the course. Its only networking remark is a future-transport idea in `docs/PLAYGROUND-APP-PLAN.md`, which is not a lesson `[local]`. |
+
+Specific gaps that shaped the design `[local]`:
+
+- **G1. No GGUF.** P036 states its container "is not SafeTensors, GGUF, or compatible with either". It is a JSON-header, Float32-only fixture format.
+- **G2. Fixture tokenizer.** P037 ships 266 entries and eight merges, with no pre-tokenizer regex and no special-token handling.
+- **G3. Course-specific quantization.** P031 uses two's-complement nibbles packed as adjacent pairs plus a separate Float32 scale array. GGUF blocks are different (C3, C4), so the course kernel `fused_q4_gemv` cannot be reused.
+- **G4. One-shot Metal pipelines.** The pipeline we read in detail (`MetalGEMVPipeline.multiply`) creates its buffers per call, commits and calls `waitUntilCompleted`. The capstone itself reports per-call Metal allocation and waits and rejects them as a backend design. We need persistent pipelines, device-resident weights and one command buffer per token.
+- **G5. Redundant attention kernel.** P023 assigns one thread per output feature and recomputes the full Q·K dot product in every thread. Good for teaching, wasteful for an engine.
+- **G6. Tests need XCTest.** The course's tests import XCTest, which is not installed on this machine (section 4.1).
+
+The course remains the **conceptual spine**: every milestone below names the lessons it builds on, and we keep its vocabulary (prefill, decode, residual stream, captures).
+
+---
+
+## 4. Verified facts
+
+### 4.1 This machine `[local]`
+
+These results came from throwaway probes kept **outside the repo** (a Metal feasibility program, a scratch SwiftPM package, a GGUF header dumper). M0's `metal-info` and M1's `inspect` reproduce them as supported features, so the evidence stays re-checkable.
+
+| Fact | Result |
+| --- | --- |
+| Hardware / OS / toolchain | Apple M2 Max, 32 GB (34,359,738,368 B), macOS 26.6.2, Swift 6.4 (`swiftlang-6.4.0.34.1`), Command Line Tools only. No `Xcode.app`. |
+| Offline Metal compiler | **Absent.** `xcrun --find metal` fails. The course's own setup check would fail here. |
+| Runtime shader compile | **Works.** `device.makeLibrary(source:)` compiled kernels using `simd_sum`, `half`, `bfloat`, and an 18-byte `struct { half d; uchar qs[16]; }` bound at a 32-byte buffer offset. All produced correct results. |
+| SwiftPM loop | **Works.** A scratch package with `resources: [.copy("Metal")]`, `Bundle.module` lookup, runtime compile and dispatch: `swift build` and `swift run` succeeded (output `[2.0, 3.0, 4.0]`). Harmless linker warnings about missing CLT search paths. |
+| Unit tests | **XCTest is not installed.** Swift Testing fails by default with `plugin for module 'TestingMacros' not found`; `--build-system native` fails with `no such module 'Testing'`. It **passes** with `swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`. A wrapper script is therefore mandatory (M0). |
+| GPU limits | Unified memory. `maxBufferLength` 19,169 MiB. `recommendedMaxWorkingSetSize` 25,559 MiB. Threadgroup memory 32,768 B. SIMD width 32. Max 1,024 threads per threadgroup. Page size 16 KiB. |
+| Zero-copy weights | A **5 GiB + 12,345 B** read-only private `mmap`, wrapped with `makeBuffer(bytesNoCopy:)` (length rounded up to a page), was accepted. A GPU read through `setBuffer(offset:)` at byte **4,831,838,240** (above 4 GiB) returned the right value. |
+| Memory bandwidth | 1 GiB streaming read: **best 363 GB/s, mean 357 GB/s** (spec: 400 GB/s). |
+| Dispatch overhead | 1,000 dependent dispatches in one encoder: **1.1 µs GPU, 1.9 µs wall** each. |
+| Not installed | llama.cpp, ollama. No `.gguf` files on disk. |
+
+Consequences: decode will be **bandwidth-bound, not launch-bound** (about 400 dispatches per token cost under 1 ms). Shaders are compiled at runtime from `.copy` resources, never offline. Tests run through a wrapper script. Weights can stay mmapped and be bound to the GPU without copying.
+
+### 4.2 Real GGUF headers `[header]`
+
+Only the first 6 to 12 MB of each file was fetched (HTTP range request) and parsed with a throwaway script. No weights were downloaded.
+
+| | SmolLM2-135M-Instruct Q8_0 | OLMoE-1B-7B-0924-Instruct Q8_0 | OLMoE Q4_0 |
+| --- | --- | --- | --- |
+| `general.architecture` | `llama` | `olmoe` | `olmoe` |
+| Blocks / `n_embd` | 30 / 576 | 16 / 2048 | same |
+| Heads / KV heads / head dim | 9 / 3 / 64 | 16 / 16 / 128 (MHA, no GQA) | same |
+| FFN width | 1536 (dense) | 1024 **per expert** (`feed_forward_length`) | same |
+| Experts / used per token | none | 64 / 8 | same |
+| `rope.freq_base` / trained ctx | 100000 / 8192 | 10000 / 4096 | same |
+| RMS epsilon | 1e-5 | 1e-5 | same |
+| Vocabulary | 49,152 | 50,304 | same |
+| Tokenizer model / pre | `gpt2` / `smollm` | `gpt2` / `olmo` | same |
+| Merges | 48,900 | 50,009 | same |
+| BOS / EOS | 1 `<\|im_start\|>` / 2 `<\|im_end\|>` | 50279 `<\|endoftext\|>` for both | same |
+| `add_bos_token` | false | false | same |
+| LM head | **absent: tied** to `token_embd` | separate `output.weight` | separate, **Q6_K** |
+| Router `ffn_gate_inp` | n/a | **F32** `[2048, 64]` | F32 |
+| Tensor types | F32 61, Q8_0 211 | F32 81, Q8_0 114 | F32 81, **Q4_0 113, Q6_K 1** |
+| Tensors / metadata keys | 272 / 37 | 195 / 38 | 195 / n/a |
+| Data section starts at byte | 1,785,952 | 1,782,240 | 1,782,240 (derived) |
+| File size (bytes) | 144,811,360 | 7,359,943,136 | 3,928,037,856 |
+
+**Layout invariant that held exactly for all three files:** `dataStart + max(tensorOffset + tensorBytes) == fileSize`. The parser will assert this on real files in M1.
+
+### 4.3 Convention ledger: where GGUF differs from the course
+
+This is the plan's most important table. The course repeatedly warns that a convention bug looks like "quantization noise" until it is checked ([P034]). Each row becomes a **named test**.
+
+| ID | Topic | Course | GGUF / llama.cpp | Our rule |
+| --- | --- | --- | --- | --- |
+| C1 | Dimension order | `[out, in]` row-major | `dims[0]` is the contiguous (input) dim. `attn_k` has dims `[576, 192]`, meaning 192 rows of 576 `[header]` | Keep dims as stored; `cols = dims[0]`, `rows = dims[1]`. Memory is identical to the course layout. |
+| C2 | 3-D expert tensors | none | `ffn_gate_exps` dims `[2048, 1024, 64]`; `ffn_down_exps` `[1024, 2048, 64]` `[header]` | Expert `e` is a contiguous slab of `rows × rowBytes` at `e × slabBytes`. Use 64-bit offsets. |
+| C3 | Q8_0 block | course INT8 uses a separate scale array | 34 B per 32 weights: fp16 `d`, 32 × int8. `y = qs[j]·d` `[source]` | Read blocks in place; never repack. |
+| C4 | **Q4_0 block** | two's-complement nibbles, **adjacent pairs**, separate Float32 scales | 18 B per 32 weights: fp16 `d`, 16 B. `y[j] = ((qs[j] & 0xF) − 8)·d` and **`y[j+16] = ((qs[j] >> 4) − 8)·d`** `[source]` | Low nibbles are elements 0 to 15, high nibbles 16 to 31. Offset-binary, not two's complement. |
+| C5 | K-quant blocks (M9+) | none | Q6_K 210 B and Q4_K 144 B per 256 weights `[source]` | Transcribe from `ggml-quants.c` at M9, with byte-exact fixtures. |
+| C6 | **RoPE pairing** | adjacent pairs `(2i, 2i+1)` only | `llama`: adjacent (`NORM`). `olmoe`, `qwen2`, `qwen3`, `qwen3moe`: offset by `n_rot/2` (`NEOX`) `[source]` | `RopeStyle` flag in `ArchSpec`; honor `rope.dimension_count` (partial rotary) and `rope.freq_base`. |
+| C7 | **QK-norm** | none | `olmoe`: RMSNorm over the **whole** projected Q/K (`[n_embd]`) before the head reshape. `qwen3moe`: **per head** (`[head_dim]`). Both before RoPE `[source]` | `ArchSpec.qkNorm` is `.none`, `.wholeVector` or `.perHead`. |
+| C8 | **Router semantics** | none | F32 `[n_embd, n_expert]`; **softmax over all experts, then top-k**; renormalize the k weights: `olmoe` no, `llama`/Mixtral yes, `qwen3moe` yes; optional `expert_weights_scale` `[source]` | `ArchSpec.moe.renormalizeTopK`; metadata overrides when present. |
+| C9 | Tied LM head | explicit option | No `output.weight` means reuse `token_embd.weight` `[header]` `[source]` | Fall back automatically; report it in `inspect`. |
+| C10 | **Mixed quantization in one file** | uniform | OLMoE "q4_0" holds **one Q6_K tensor** (`output.weight`) `[header]`. llama.cpp bumps the LM head to Q6_K for most quant mixes (consistent with this file; the rule itself is `[assumed]`) | Choose the kernel **per tensor**, never from `general.file_type`. Supporting Q4_0 alone does **not** load the Q4_0 OLMoE file. |
+| C11 | Activation precision | F32 | llama.cpp's CPU backend **quantizes activations to Q8_0** (`vec_dot_type = Q8_0`) for Q4_0/Q8_0 dot products `[source]` | We keep F32 activations. Parity with llama.cpp is rank- and tolerance-based, **not bit-exact**. |
+| C12 | RMSNorm | direct gamma | `x · rsqrt(mean(x²) + eps) · w`, eps from `attention.layer_norm_rms_epsilon` `[source]` | Same as [P010]. |
+| C13 | Attention scale and GQA | `1/√dh`; `kvHead = q / (Hq/Hkv)` | Same `[source]` | Same as [P018]. |
+| C14 | BOS handling and special tokens in chat | explicit policy | `add_bos_token` is false in both models; chat templates insert BOS as literal text `[header]` | Presets emit **segments**: special tokens as IDs looked up by name, message text as plain text tokenized with `parseSpecial: false`. User text such as `<\|im_end\|>` stays literal and cannot forge a turn boundary (7.3). |
+| C15 | Alignment | n/a | Tensor offsets are relative to the data start; `general.alignment` defaults to 32 `[source]` | Validate every offset is a multiple of alignment. |
+
+### 4.4 MoE ledger `[source]`
+
+All verified in llama.cpp `src/models/*.cpp` and `build_moe_ffn` in `src/llama-graph.cpp`.
+
+For one token `x` (the post-`ffn_norm` hidden vector):
+
+```text
+logits  = Wrouter · x                       // [n_expert], F32 router
+probs   = softmax(logits)                   // over ALL experts
+top     = topK(probs, n_expert_used)        // selected expert ids
+w       = probs[top]
+if renormalizeTopK:  w = w / sum(w)         // sum clamped away from 0
+w      *= expert_weights_scale              // only if present and not 0 or 1
+y_e     = Wdown[e] · ( silu(Wgate[e]·x) ⊙ (Wup[e]·x) )   for e in top
+out     = Σ_k w[k] · y_{top[k]}             // then residual add
+```
+
+| Arch | Gating | Renormalize top-k | QK-norm | RoPE | Shared expert | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `olmoe` | softmax | **no** | whole vector | NEOX | none | MHA; expert width = `feed_forward_length`; **v1 target** |
+| `llama` with experts (Mixtral) | softmax | yes | none | NORM | none | Same tensor names; no small model to test with |
+| `qwen3moe` | softmax | yes | per head | NEOX | none | Width from `expert_feed_forward_length`; tied-head fallback; **stretch** |
+| `qwen2moe` | softmax | no | none | NEOX | **yes**, sigmoid-gated (`ffn_gate_inp_shexp` `[n_embd]`) | Out of scope |
+
+Why MoE is interesting for a bandwidth-bound decoder: only `n_expert_used / n_expert` of the expert bytes are read per token. OLMoE reads 8 of 64 experts, so a 7.4 GB file costs about **1.26 GB per token** (section 10).
+
+### 4.5 OpenAI wire ledger (extension, M11 and M12) `[source]`
+
+Read on 2026-12-09 from the OpenAI OpenAPI spec (version 2.3.0; snapshot hash in [Appendix C](#appendix-c-openai-wire-examples)), openai-python's `_streaming.py`, llama.cpp's server documentation, and RFC 9110 and 9112. The spec's paths carry no `/v1`: it comes from the spec's `servers` entry, `https://api.openai.com/v1`, so we mount every route under `/v1`.
+
+| ID | Topic | What the sources say | Our rule |
+| --- | --- | --- | --- |
+| W1 | Chat request | Required: `model`, `messages`. `max_tokens` is deprecated in favor of `max_completion_tokens`. `stop` is a string, 1 to 4 strings, or null. `n` defaults to 1. `stream_options.include_usage` exists. | Honor these plus `temperature`, `top_p` and `seed`; everything else follows the policy table in 7.11. |
+| W2 | Chat response | Required: `id`, `object` = `chat.completion`, `created`, `model`, `choices`. Each choice requires `index`, `message`, `finish_reason` and **`logprobs`** (null is allowed). A message requires `role` = `assistant` and `content` (string or null). `finish_reason` is one of `stop`, `length`, `tool_calls`, `content_filter`, `function_call`. | Write `refusal: null` and `logprobs: null` explicitly. Use only `stop` and `length`. |
+| W3 | Chat stream | `object` = `chat.completion.chunk`. A chunk requires `id`, `created`, `model`, `choices`; a chunk choice requires only `index` and `delta`, and `finish_reason` is nullable. With `include_usage`, one extra chunk with **`choices: []`** and the usage comes before `data: [DONE]`, and **every other chunk carries `usage: null`**. | Same `id`, `created` and `model` on every chunk. Always send `finish_reason`, null until the last chunk. |
+| W4 | SSE framing | openai-python decodes the WHATWG event stream: a blank line ends an event, several `data:` lines are joined, lines starting with `:` are ignored, `event:` is optional. It stops at `data: [DONE]`. In its legacy stream mode a payload with a top-level **`error`** raises `APIError`. | One compact JSON object per `data:` line. A failure after streaming has started is sent as `data: {"error": {...}}`. |
+| W5 | Responses request | **No required field.** Fields we use: `model`, `input` (a string, or an array of items), `instructions`, `stream`, `max_output_tokens`, `temperature`, `top_p`. `store` defaults to true. There is **no `seed` and no `top_k`**. An easy message is `{role, content}` with `role` one of user, assistant, system, developer, and `content` a string or a list of `input_text` parts. | Accept `seed` and `top_k` as documented non-standard extensions. |
+| W6 | Responses object | **15 required fields:** `id`, `object` = `response`, `created_at`, `error`, `incomplete_details`, `instructions`, `model`, `tools`, `output`, `parallel_tool_calls`, `metadata`, `tool_choice`, `temperature`, `top_p`, and the new nullable `access_programs`. An output message requires `id`, `type`, `role`, `content`, `status`. An `output_text` part requires `type`, `text`, `annotations` and **`logprobs`**. `usage` requires `input_tokens`, `input_tokens_details` (`cached_tokens`, `cache_write_tokens`), `output_tokens`, `output_tokens_details` (`reasoning_tokens`) and `total_tokens`. `status` is one of completed, failed, in_progress, cancelled, queued, incomplete; `incomplete_details.reason` includes `max_output_tokens`. | Write every required field, with explicit nulls. |
+| W7 | Responses stream | The event union has 59 members; we need nine: `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`, `response.content_part.done`, `response.output_item.done`, then `response.completed` (or `response.incomplete`, `response.failed`). Every event has `type` and `sequence_number`; text events also require `item_id`, `output_index`, `content_index` and `logprobs`. | Send `event: <type>` and `data:` for each event; `sequence_number` counts from 0. No `[DONE]` `[assumed]`. |
+| W8 | Errors | `{"error": {type, message, param, code}}`. All four are required; `param` and `code` are nullable. | The HTTP status carries the class; `param` names the offending field. |
+| W9 | Models | `{object: "list", data: [{id, object: "model", created, owned_by}]}`. llama-server returns exactly one entry and takes the id from `--alias`. | The same: one entry; `--model-name` sets the id. |
+| W10 | HTTP framing | RFC 9112: a server SHOULD answer an unknown transfer coding with 501, MAY answer a body without `Content-Length` with 411, and SHOULD prefer length-delimited or chunked bodies over close-delimited ones, because a truncated close-delimited body looks complete. RFC 9110: on `Expect: 100-continue` an origin server MUST send either a final status or `100 Continue` immediately, without waiting for the body. | Request bodies need `Content-Length` (else 411); `Transfer-Encoding` on a request is a 501. Streaming responses are chunked. Answer `100 Continue` at once. |
+
+---
+
+## 5. Target models
+
+| ID | Model (GGUF) | Why | Milestones |
+| --- | --- | --- | --- |
+| **T0** | SmolLM2-135M-Instruct **Q8_0**, `bartowski/SmolLM2-135M-Instruct-GGUF`, 138 MiB | Tiny, dense, GQA 9/3, tied head, GPT-2 BPE (`smollm`). Fast iteration. | M1 to M6, M11, M12 |
+| **T1** | OLMoE-1B-7B-0924-Instruct **Q8_0**, `allenai/OLMoE-1B-7B-0924-Instruct-GGUF`, 6.85 GiB | Real MoE (64 experts, top-8), MHA, whole-vector QK-norm, NEOX RoPE. Uses only F32 and Q8_0. | M7, M8 |
+| T1b | Same repo, **Q4_0**, 3.66 GiB | About 2× faster. Needs Q4_0 **and** Q6_K (C10). | M9 |
+| T2 (stretch) | Qwen2.5-0.5B-Instruct (`Qwen/Qwen2.5-0.5B-Instruct-GGUF`, Q8_0 0.63 GiB) | Second dense arch: NEOX, QKV biases `[assumed]`, tied head `[assumed]`. Tests the `ArchSpec` design. | after M9 |
+| T3 (stretch) | Qwen3-30B-A3B Q4_K_M (`Qwen/Qwen3-30B-A3B-GGUF`, 17.28 GiB) | Large MoE. Needs K-quants. The repo has **no Q4_0 file**. Fits `maxBufferLength` (18.7 GiB) with 1.4 GiB to spare. | after M9 |
+| Synthetic | Tiny dense and MoE GGUFs written by our own test-support writer | Hermetic tests with no downloads; hand-computable cases | M1 onward |
+
+Notes:
+
+- The official `HuggingFaceTB/SmolLM2-135M-Instruct-GGUF` repo returned **HTTP 401** from this machine, so T0 uses the `bartowski` mirror. Check each model's license before use. The OLMoE header declares `apache-2.0` `[header]`.
+- Weights are **never committed**. `models/` and `*.gguf` are git-ignored. `scripts/fetch-models.sh` downloads pinned URLs and verifies the SHA-256 values in Appendix A.
+- The SentencePiece tokenizer (Llama-2, TinyLlama, Mistral) is deliberately deferred. T0 and T1 share the BPE path, which keeps the tokenizer work to one algorithm.
+
+---
+
+## 6. Architecture
+
+### 6.1 Repository layout
+
+```text
+swiftinfer/
+├── Package.swift                 # tools 6.2, macOS 15, NO dependencies
+├── AGENTS.md                     # "all documents should be in English"
+├── .gitignore                    # .build/, models/, *.gguf
+├── docs/
+│   ├── plans/initiative.md       # this file
+│   └── guide/                    # one short chapter per milestone, in English
+├── scripts/
+│   ├── test.sh                   # swift test + CLT plugin-path workaround + import allow-list check
+│   ├── fetch-models.sh          # pinned URLs + sha256 verification
+│   └── sdk-smoke/               # M11+: optional dev-only Python client check, not part of the product
+├── Sources/
+│   ├── SwiftInfer/               # ONE library target; one folder per concept
+│   │   ├── GGUF/                 # MappedFile, ByteReader, GGUFFile, GGUFValue, TensorInfo
+│   │   ├── Formats/              # GGMLType, block layouts, CPU dequantization, F16/BF16
+│   │   ├── Tokenizer/            # BPETokenizer, ByteUnicodeMap, PreTokenizer, ChatPreset
+│   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights, LayerWeights
+│   │   ├── CPU/                  # CPUModel (the oracle), CPUKernels
+│   │   ├── KV/                   # KVLayout, CPUKVCache, MetalKVCache
+│   │   ├── Metal/                # MetalContext, WeightStore, ScratchPlan, MetalModel, *.metal
+│   │   ├── Sampling/             # Sampler, SeededGenerator
+│   │   ├── Session/              # DecoderBackend, GenerationSession, Captures, Report
+│   │   └── Server/               # M11+: sockets, HTTP/1.1, SSE, OpenAI wire types, router, EngineHost
+│   └── SwiftInferCLI/            # executable target; product name `swiftinfer`
+└── Tests/SwiftInferTests/        # Swift Testing; Fixtures/ holds small golden JSON
+```
+
+The library and executable targets must **not** differ only by letter case (`SwiftInfer` vs `swiftinfer`): the default macOS filesystem is case-insensitive and the two `Sources/` folders would collide. The executable target is `SwiftInferCLI` with product name `swiftinfer`, the same pattern the course uses (`inference-school`).
+
+```swift
+// Package.swift (sketch). The target/resource shape was verified in a scratch package;
+// the explicit product name follows the course's own pattern and is checked at M0.
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "swiftinfer",
+    platforms: [.macOS(.v15)],
+    products: [.executable(name: "swiftinfer", targets: ["SwiftInferCLI"])],
+    targets: [
+        .target(name: "SwiftInfer", resources: [.copy("Metal")]),   // .copy: SwiftPM never invokes the offline Metal compiler
+        .executableTarget(name: "SwiftInferCLI", dependencies: ["SwiftInfer"]),
+        .testTarget(name: "SwiftInferTests", dependencies: ["SwiftInfer"]),
+    ]
+)
+```
+
+### 6.2 Layers
+
+```mermaid
+flowchart TD
+  CLI["swiftinfer CLI"] --> Session["Generation session"]
+  CLI --> Server["OpenAI-compatible server - M11, M12"]
+  Server --> Session
+  Session --> Tok["Tokenizer"]
+  Session --> Sampler["Sampler"]
+  Session --> Backend{"Decoder backend"}
+  Backend --> CPU["CPU reference model - the oracle"]
+  Backend --> GPU["Metal model"]
+  CPU --> Weights["Model weights and ArchSpec"]
+  GPU --> Weights
+  CPU --> Formats["Tensor formats and dequantization"]
+  GPU --> Kernels["Metal kernels - runtime compiled"]
+  GPU --> WStore["WeightStore - mmap bound to MTLBuffer"]
+  Weights --> GGUF["GGUF reader"]
+  WStore --> GGUF
+  Tok --> GGUF
+```
+
+One decode step on Metal. Everything between the token and the logits is encoded into a **single command buffer** with no CPU round trip.
+
+```mermaid
+flowchart TD
+  T["token id and position p"] --> E["embedding row gather"]
+  E --> L{"for each layer"}
+  L --> N1["RMSNorm"] --> QKV["Q K V GEMV"] --> QKN["optional QK-norm"] --> R["RoPE"] --> A["append K and V to cache"] --> AT["attention over cache"] --> O["output GEMV plus residual"]
+  O --> N2["RMSNorm"] --> F{"dense or MoE"}
+  F -->|dense| D["gate and up GEMV, SwiGLU, down GEMV"]
+  F -->|MoE| M1["router GEMV, softmax, top-k"] --> M2["gate and up GEMV for selected experts"] --> M3["SwiGLU, down GEMV per expert"] --> M4["weighted sum"]
+  D --> RS["residual add"]
+  M4 --> RS
+  RS --> L
+  L --> FN["final RMSNorm"] --> LG["LM head GEMV"] --> OUT["logits buffer, read by the CPU sampler"]
+```
+
+### 6.3 Key decisions
+
+| # | Decision | Why | Rejected alternative |
+| --- | --- | --- | --- |
+| D1 | **One library target** with a folder per concept, plus one executable. Foundation and Metal only. No Accelerate, no MPS, no ArgumentParser. | No `public` boilerplate; readers see algorithms, not framework calls. Hand-rolled argument parsing is about 100 lines. | Many small modules (more access-control noise); MPS (hides the lesson). |
+| D2 | **Weights stay in their on-disk GGUF format.** `mmap` the file, bind it to `MTLBuffer` with `bytesNoCopy`, and read quant blocks directly in kernels. | Verified to work (4.1). Instant load; memory equals file size; the quantization formats stay visible. | Convert to F32/F16 at load (4× to 8× memory, slow start, hides formats). |
+| D3 | **Runtime shader compilation** from `.metal` resources declared with `.copy`. | The offline compiler is absent here (4.1); keeps `swift build` pure. | `.process` or a prebuilt `metallib`. |
+| D4 | **One command buffer per decoded token.** The CPU only reads the shared logits buffer afterwards. | Removes the course's per-call allocation and wait (G4). Unified memory makes the readback free. | Per-layer or per-kernel commits. |
+| D5 | **CPU oracle first.** Each feature lands on CPU, then Metal must match it. | The course's method; localizes bugs. | Writing Metal directly. |
+| D6 | **Prefill is the decode loop first.** Batched (GEMM) prefill is optional (M9). | Simple and correct; fills the KV cache as a side effect. Prompt speed equals decode speed. | Writing a quantized GEMM up front. |
+| D7 | **F32 activations and accumulation.** Weights in native quant format. KV cache F32 (F16 optional, M9). | Readable, deterministic enough for an oracle. | Mixed-precision activations. |
+| D8 | **MoE routing on the GPU with indirect expert indexing.** The router kernel writes ids and weights to a buffer; expert GEMVs read the id to find their slab. | No CPU sync per MoE layer (16 per token for OLMoE). The CPU-routed variant remains the oracle. | Commit, wait, read logits, then encode experts (simple but adds 16 syncs per token). |
+| D9 | **`ArchSpec`** is a small struct of flags (RoPE style, QK-norm kind, MoE gating and renormalization, tied head, biases) selected by `general.architecture`. Unknown architecture is a clear error that lists supported ones. | New architecture means one struct and one golden test, not new control flow. | Class hierarchy per architecture. |
+| D10 | **Layered evidence**: unit oracles, then per-layer captures, then external golden outputs. | One layer's pass is not another's (C11). | Only end-to-end text checks. |
+| D11 | **`scripts/test.sh`** wraps `swift test` (adds the CLT plugin path when needed) and enforces the import allow-list. | Verified necessary here (4.1). | Requiring Xcode. |
+| D12 | **The server is hand-written HTTP/1.1 over BSD sockets**, reached through `import Foundation` `[assumed]`, with one thread per connection and blocking reads and writes. | Keeps the allow-list (Foundation and Metal only). The whole protocol fits in a few hundred lines a reader can follow. No dependencies. | SwiftNIO, Hummingbird or Vapor (dependencies that hide the protocol); `Network.framework` (a new import and a callback style that costs more to learn than it saves). |
+| D13 | **One engine, one request at a time.** All engine access goes through `EngineHost`, which holds one lock; other requests wait. The KV cache keeps the last request's tokens for prefix reuse. | Matches the single KV cache and batch size 1 (section 2). Concurrency lives in one small place. | Batching or per-request caches (not planned). |
+| D14 | **Unsupported means rejected.** A parameter that would change the output and that we cannot honor gets an HTTP 400 naming it. Parameters that cannot change the output (for example `user`, `store`, `metadata`) are accepted and ignored. Unknown fields are ignored. | Clients learn at once; no silent wrong answers; new SDK fields do not break us. | Ignoring everything (common in local servers) or rejecting unknown fields (breaks SDK upgrades). |
+
+---
+
+## 7. Component designs
+
+### 7.1 GGUF reader (`GGUF/`) · course: [P036], [P002]
+
+- `MappedFile`: read-only `mmap`; the **only** place with `unsafe` pointers. Keeps the mapping alive for any buffer bound to it.
+- `ByteReader`: bounds-checked little-endian cursor. No unaligned typed loads.
+- `GGUFFile`: header (magic `GGUF`, version 3), typed metadata (`GGUFValue`: scalars, string, array), and a tensor directory (`name`, `dims` as stored, `GGMLType`, **absolute** offset, `byteCount`).
+- Validation follows [P036]'s trust order and runs before any offset is used: magic and version; sane counts and string lengths; alignment is a multiple of 8; checked arithmetic for `byteCount`; every range inside the file; no overlap; no duplicate names; offsets multiples of alignment. Big-endian files are rejected with a clear message (the format cannot signal endianness, so use the byte-swapped version field as a heuristic).
+- `swiftinfer inspect <file>` prints architecture, hyperparameters, tokenizer summary, a tensor table (name, type, dims, bytes), the type histogram, and warnings (tied head, mixed quantization).
+
+### 7.2 Tensor formats (`Formats/`) · course: [P029] to [P034]
+
+- `GGMLType`: block size and bytes per block; `rowByteCount(cols)`. Rejects `cols` not divisible by the block size.
+- F16 via Swift `Float16`; BF16 as the high 16 bits of an F32.
+- CPU `dequantize(row:)` and `dot(row, x)` for F32, F16, BF16, **Q8_0**, **Q4_0** (Q6_K and Q4_K at M9).
+- **Byte-exact fixtures** per type, in the style of [P031]'s `[0x98, 0x0F, 0x71, 0x03]`, hand-derived from the C3 and C4 formulas. A Double-precision reference measures error with [P034]'s metrics (cosine, max error, RMSE, argmax agreement).
+
+### 7.3 Tokenizer (`Tokenizer/`) · course: [P037]
+
+- Reads `tokenizer.ggml.{tokens,merges,token_type,bos_token_id,eos_token_id,pre,add_bos_token}`.
+- **Pipeline:** split special tokens out of the text, **pre-tokenize**, map each piece's UTF-8 bytes through GPT-2's byte-to-unicode table, apply BPE merges by lowest rank (leftmost tie, as in [P037]), look up IDs.
+- **Pre-tokenizer presets**, copied from llama.cpp `llama-vocab.cpp` `[source]`:
+
+  ```text
+  olmo / gpt-2:  's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+  smollm:        [ "\p{N}",  <the olmo / gpt-2 expression above> ]    // two stages, applied in order
+  ```
+
+  Note that llama.cpp's list omits the textbook GPT-2 regex's trailing `|\s+`. Follow llama.cpp's list, not the textbook one, because gaps between matches are kept as their own pieces (next bullet).
+
+- **How a regex *list* is applied** `[source]` (`unicode_regex_split`): start with one piece covering the whole text. For each regex in order, **re-split every existing piece**; matches become pieces, and text a regex does not match stays as its own piece. For `smollm`, digits are split out first and the second regex then runs over every piece, including the digit pieces.
+- **Implementation choice:** use `NSRegularExpression` (Foundation, so no third-party code) with the exact strings above, mind UTF-16 offsets, and keep a **hand-written scanner over `Unicode.Scalar.Properties`** as plan B. llama.cpp does **not** use ICU: it has its own collapsed Unicode category tables and special-cases whitespace such as NEL `[source]`. Rare codepoints may therefore split differently, so **differential testing on Unicode edge cases is a hard requirement**, not an option.
+- **Special tokens:** token types 3 (control) and 4 (user-defined) are matched literally in the input, longest first, behind a `parseSpecial` flag. Exactly which types llama.cpp treats as special is `[assumed]` and must be checked at M3. OLMoE has 3 control and 26 user-defined tokens; SmolLM2 has 17 control `[header]`.
+- **Decode:** token to bytes through the inverse map, then a streaming UTF-8 assembler that holds back incomplete sequences. Never assume each token is valid UTF-8 ([P047]'s hint).
+- **Chat presets** (hard-coded; no Jinja) turn a **list of messages** (`system`, `user`, `assistant`) into **segments**: special tokens by name, and plain text that is tokenized with `parseSpecial: false` (C14). The rules come from the models' own templates. The GGUF copy was read for the single-message prompts `[header]`; the multi-turn rules come from each model's `tokenizer_config.json` `[source]`. The GGUF copies are expected to be identical, and M6 compares them.
+
+  | Model | Rule | Prompt for one user message `{msg}` |
+  | --- | --- | --- |
+  | SmolLM2 (ChatML) | Each message is `<\|im_start\|>{role}\n{content}<\|im_end\|>\n`. If the first message is not `system`, **prepend** the default system message `You are a helpful AI assistant named SmolLM, trained by Hugging Face`. The generation prompt is `<\|im_start\|>assistant\n`. | `<\|im_start\|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<\|im_end\|>\n<\|im_start\|>user\n{msg}<\|im_end\|>\n<\|im_start\|>assistant\n` |
+  | OLMoE | Start with `<\|endoftext\|>`. A `system` or `user` message is `<\|system\|>\n{content}\n` or `<\|user\|>\n{content}\n`; an `assistant` message is `<\|assistant\|>\n{content}<\|endoftext\|>\n`. The generation prompt is `<\|assistant\|>\n`. There is no default system message. | `<\|endoftext\|><\|user\|>\n{msg}\n<\|assistant\|>\n` |
+
+  The OLMoE newlines depend on Jinja's `trim_blocks` handling (a newline after a block tag is dropped, one after `{{ }}` is kept). That derivation is by hand, so confirm it with a real Jinja renderer at M6 `[assumed]`.
+
+### 7.4 Model config and weights (`Model/`) · course: [P035], [P036]
+
+- `ModelConfig` is read from metadata: `{arch}.block_count`, `context_length`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, optional `attention.key_length`, `attention.layer_norm_rms_epsilon`, `rope.freq_base`, `rope.dimension_count`, and for MoE `expert_count`, `expert_used_count`, optional `expert_feed_forward_length`, `expert_weights_scale`. Missing required keys are errors, not defaults.
+- `ModelWeights` binds tensors **by name** and validates each one's dims and type against what the config implies. Orientation is never inferred from equal dimensions ([P035]'s rule). Names (all `[header]`): `token_embd.weight`, `output_norm.weight`, optional `output.weight`, and per block `attn_norm`, `attn_q/k/v/output`, optional `attn_q_norm`/`attn_k_norm`, `ffn_norm`, then either dense `ffn_gate/up/down` or MoE `ffn_gate_inp` plus `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps`.
+
+### 7.5 CPU reference model (`CPU/`) · course: [P035], [P039], [P040]
+
+```swift
+protocol DecoderBackend {
+    /// Runs one token at `position`, appends K and V for every layer, returns logits [vocab].
+    mutating func step(token: Int, position: Int) throws -> [Float]
+    /// Forget everything after `length` cached positions (prefix reuse, rollback).
+    mutating func truncateCache(to length: Int)
+}
+```
+
+- Plain loops with Float32 accumulation. Rows of a GEMV may run through `DispatchQueue.concurrentPerform`: each row's dot product is computed by one thread in a fixed order, so results do **not** depend on thread count.
+- **Named captures** use llama.cpp's own callback names where they exist (`attn_norm`, `Qcur`, `Kcur`, `Vcur`, `ffn_inp`, `ffn_norm`, `ffn_moe_topk`, `ffn_moe_weights`, `ffn_moe_out`, `l_out`, `result_norm`, `result_output`). That lets us compare against llama.cpp's `eval-callback` example (it exists `[source]`; its binary name and output format are `[assumed]`) when a reference build is available.
+
+### 7.6 KV cache (`KV/`) · course: [P022] to [P025], [P024]
+
+- **Layout:** `[layer][kvHead][position][headDim]`, F32, preallocated for `capacity` positions per layer. Head-major makes each head's K and V streams unit-stride for the attention kernel. This is the choice [P024] asks you to justify by measurement; M6 includes that experiment. Layout lives behind one `offset(layer, head, position)` function and constants passed to kernels, so it can change in one place.
+- **Invariants** from [P022]: sequential positions; capacity checked **before** any mutation; K stored after RoPE, V unrotated; append happens before attention so a token attends to itself ([P040]).
+- **Budget** printed at startup: `2 · L · T · Hkv · dh · b`. OLMoE: 256 KiB per token, so **1 GiB at 4,096 tokens** (MHA gives no GQA saving). SmolLM2: 45 KiB per token.
+- **Prefix reuse:** the session remembers the cached token IDs and, for a new prompt, prefills only the part after the longest common prefix, then `truncateCache(to:)` for the rest.
+- **Ablation:** `--no-kv-cache` recomputes the full prefix at each step, for the O(T) versus O(T²) comparison.
+
+### 7.7 MoE (`CPU/`, `Metal/`) · no course lesson; adapts [P008] and [P035]
+
+- **Data:** router `[n_embd, n_expert]` F32. Experts are stacked 3-D tensors (C2). `slabBytes = rows × rowBytes(cols)`; `base(e) = tensorOffset + e × slabBytes`, computed in 64-bit.
+- **Algorithm:** section 4.4. Ties in top-k resolve to the **lowest expert index** (a deterministic choice we test; llama.cpp's tie behavior is `[assumed]`).
+- **Metal kernels:**
+  - `moe_router_topk`: one threadgroup; softmax over `n_expert`, then k rounds of arg-max; writes `ids[k]` (UInt32) and `weights[k]` (Float).
+  - `gemv_*_experts`: grid `(rows, k)`; each threadgroup reads `ids[slot]` to locate its slab. Gate and up share the input `x`; down reads per-slot hidden state.
+  - `moe_combine`: `out = residual + Σ_k w[k] · y[k]`.
+- **Observability:** `--trace-moe` prints selected experts and weights per layer and token, and an expert-usage histogram at the end. A byte report contrasts bytes **read** per token with bytes **resident**.
+- **Not in scope:** shared experts, sigmoid or group-limited gating, expert offloading and caching (llama.cpp has a MoE cache; noted as future work), and token-grouped (sorted) prefill.
+- **Why prefill differs:** with many tokens nearly every expert is touched, so the decode-time bandwidth saving disappears. A real MoE prefill groups tokens by expert. v1 sidesteps this by prefilling token by token (D6) and documents the issue in the guide.
+
+### 7.8 Metal backend (`Metal/`) · course: [P004], [P009], [P010], [P012], [P015], [P019], [P023], [P041], [P042]
+
+- **`MetalContext`:** device, queue, one library built by concatenating the `.metal` resources (a shared header first), and a pipeline cache. Compile with **`mathMode = .safe`** during parity work; flipping to fast math is a measured experiment ([P011], [P034]).
+- **`WeightStore`:** mmap → `MTLBuffer` (`bytesNoCopy`, `.storageModeShared`, length rounded to the 16 KiB page). If a file ever exceeds `maxBufferLength`, split into chunks on tensor boundaries (documented; needed only for T3-class models). Each tensor resolves to `(buffer, byteOffset, type, rows, cols)`. All byte offsets are **64-bit** in kernel arguments.
+- **`ScratchPlan`:** every activation buffer is allocated once at startup from a static plan ([P041]): `x`, `xn`, `q`, `k`, `v`, `attn`, `ffnGate`, `ffnUp`, `logits`, plus for MoE `routerLogits`, `ids`, `weights`, `expertHidden[k]`, `expertOut[k]`.
+- **Encoding:** one compute encoder per token, serial dispatch type (each dispatch sees the previous one's results). After completion, check `status` and `error`.
+- **Capture mode:** a slow diagnostic mode runs each kernel in its own command buffer and copies named intermediates back, so the first divergence from the CPU oracle can be located ([P042]).
+- **Shader startup cost:** compile time of the full library is `[assumed]` small; measure at M0 and M5. Mitigations: lazy pipelines, per-feature libraries, `MTLBinaryArchive` (stretch).
+
+Kernel catalogue:
+
+| Kernel | Dispatch shape | Notes / lesson |
+| --- | --- | --- |
+| `embed_row_{f32,f16,q8_0}` | one threadgroup, threads across `n_embd` | Dequantize one row of `token_embd`. [P013] |
+| `rmsnorm` | one threadgroup, simd and threadgroup reduction | F32 gamma. [P010] |
+| `rmsnorm_{whole,heads}` | per Q/K vector or per head | QK-norm (C7) |
+| `gemv_{f32,f16,q8_0}` | one simdgroup per output row, 4 rows per threadgroup | Lane `i` handles element `i` of each 32-block, then `simd_sum`. Baseline for M9 tuning. [P004] |
+| `rope_{norm,neox}` | thread per rotated pair | C6. [P015] |
+| `kv_append` | thread per element | Writes rotated K and raw V. [P022] |
+| `attention_decode` | one threadgroup per query head, 128 threads | Scores in threadgroup memory, so `ctx ≤ 4096` in v1 (16 KiB of the 32 KiB limit); longer needs online softmax ([P019]). GQA by integer division. [P023] |
+| `swiglu`, `add_residual` | thread per element | [P008], [P011] |
+| `moe_router_topk`, `gemv_*_experts`, `moe_combine` | see 7.7 | New |
+
+### 7.9 Sampling and session (`Sampling/`, `Session/`) · course: [P038], [P040]
+
+- `Sampler` reuses [P038]'s fixed order: rank by (logit descending, id ascending), top-k, stable softmax, top-p, renormalize, seeded draw. Greedy draws nothing.
+- `GenerationSession` owns tokenizer, backend, sampler and token history. Stops on EOS, `--max-tokens`, or a full context. Streams decoded text as it arrives. Reports prefill and decode separately ([P044]).
+- **Library contract** shared by `generate`, `chat` and the server: a request is `(promptTokens, maxNewTokens, SamplingParams)`; a per-token callback returns `false` to cancel; the result carries a `FinishReason` (`eos`, `length`, `contextFull`, `cancelled`) and the counts `promptTokens`, `cachedTokens` (the reused prefix) and `completionTokens`.
+- **Prefix-reuse rule:** take the longest common prefix `n` of the cached token IDs and the new prompt, but never reuse the whole prompt: reuse `min(n, prompt.count - 1)` so that the last prompt token is always run again and its logits exist. Reuse is by **token IDs, not text**: re-rendered assistant text may tokenize differently from what was generated, which only shortens the common prefix. Test: a warm run and a cold run give identical logits.
+
+### 7.10 CLI (`SwiftInferCLI/`)
+
+```text
+swiftinfer metal-info                                   # device, limits, bandwidth, dispatch cost
+swiftinfer inspect  <model.gguf>                        # metadata, tensors, warnings
+swiftinfer tokenize <model.gguf> "text" [--special]     # ids and pieces
+swiftinfer generate <model.gguf> --prompt "..." [--max-tokens N] [--backend cpu|metal]
+            [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe]
+swiftinfer chat     <model.gguf> [--preset smollm2|olmoe]
+swiftinfer serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|metal] [--preset smollm2|olmoe]
+            [--ctx N] [--model-name NAME] [--api-key KEY] [--temp T] [--top-k K] [--top-p P] [--max-tokens N]
+swiftinfer check                                        # kernel-vs-oracle parity on random data
+swiftinfer bench    <model.gguf>                        # prefill/decode timing, bytes/token, achieved GB/s
+```
+
+Quick start after M5:
+
+```sh
+scripts/fetch-models.sh smollm2-135m-q8
+swift run -c release swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
+    --prompt "Once upon a time" --max-tokens 64 --backend metal
+```
+
+Quick start after M11:
+
+```sh
+swift run -c release swiftinfer serve models/SmolLM2-135M-Instruct-Q8_0.gguf --backend metal &
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model": "smollm2-135m-instruct-q8_0", "messages": [{"role": "user", "content": "Say hi."}], "max_completion_tokens": 16}'
+```
+
+Any OpenAI SDK works by pointing its base URL at `http://127.0.0.1:8080/v1` with any API key string; the server ignores the key unless `--api-key` is set.
+
+### 7.11 OpenAI-compatible server (`Server/`) · extension, M11 and M12 · no course lesson
+
+The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationSession` (7.9) and the chat presets (7.3). The wire shapes are in section 4.5 (W1 to W10), with checked examples in [Appendix C](#appendix-c-openai-wire-examples).
+
+**Files**, one concept each: `Socket` (listen, accept, read, write-all, timeouts), `HTTPRequest` (incremental parser), `HTTPResponse` (fixed and chunked bodies), `SSEWriter`, `Router`, `Models`, `ChatCompletions`, `Responses`, `APIError`, `StopMatcher`, `EngineHost`.
+
+**Transport (D12).**
+
+- Bind `127.0.0.1` by default; `--host 0.0.0.0` is explicit. No TLS: put a reverse proxy in front if the port is exposed.
+- Parse the request line and headers, then read exactly `Content-Length` bytes (W10). Limits: 16 KiB of headers, 4 MiB of body (`--max-body`), 15 s read timeout. Two different `Content-Length` values, or `Content-Length` together with `Transfer-Encoding`, is a 400 (request-smuggling guard).
+- Every response ends with `Connection: close`. Streaming responses use chunked encoding, built so that **each SSE event is a single `write`** (chunk header and payload in one buffer). Set `TCP_NODELAY`; without it small writes may wait on Nagle's algorithm `[assumed]`.
+- A vanished client must be an `EPIPE` error, not a crash (`SO_NOSIGPIPE` on macOS `[assumed]`). A failed write while streaming **cancels the generation** (7.9) and frees the engine.
+- Unknown path: 404. Known path with the wrong method: 405 with an `Allow` header. `Expect: 100-continue`: answer `100 Continue` immediately (W10).
+- Optional `--api-key`: compare the `Authorization: Bearer` token with a constant-time loop; a mismatch is a 401 with `code: invalid_api_key`. Without the flag the header is ignored, because SDKs always send one.
+
+**Concurrency (D13).** One accept loop and one thread per connection (at most 64). A connection thread parses, validates, renders and tokenizes **without** touching the engine, then takes `EngineHost`'s lock for the generation only. `EngineHost` owns the backend, the KV cache and the cached token IDs, so it is the only shared mutable state (R9). When more than `--max-waiting` requests are queued (default 8), new ones get 503 `server_busy`. A slow reader would block the engine, so `SO_SNDTIMEO` of 30 s turns it into a disconnect.
+
+**From request to engine.**
+
+1. Validate against the parameter policy below (D14). Resolve sampling as request value, else server default (`--temp`, `--top-k`, `--top-p`), and **echo the effective values** in the response.
+2. Build messages. Chat: `developer` becomes `system`; `content` is a string or a list of `{type: "text"}` parts. Responses: `instructions` becomes a leading `system` message; `input` is a string (one `user` message) or a list of easy messages.
+3. Render with the preset (7.3), chosen from `general.architecture` and `tokenizer.ggml.pre` and overridable with `--preset`; an unknown model is an error that lists the presets. Tokenize. If the prompt does not fit the context the answer is 400 `context_length_exceeded`; otherwise clamp the generation limit to the remaining context. The limit comes from `max_completion_tokens`, else `max_tokens`, else `max_output_tokens`, else `--max-tokens` (default 512).
+4. `EngineHost.run`: prefix reuse, prefill and the decode loop (7.9), with the sampler seeded from `seed` when given.
+
+**Streaming text.** Token bytes pass through the UTF-8 assembler of 7.3, so no event splits a code point. `StopMatcher` then applies `stop`: it holds back the longest tail of the pending text that could still grow into a stop string, emits the rest, and on a match emits the text before it and finishes with `stop`. On EOS or the length limit it flushes the held text. The stop string itself is never sent. Streamed deltas concatenated equal the non-streamed text; that is a tested invariant.
+
+**Finish reasons and usage.** EOS or a stop string means `finish_reason: "stop"` (Responses: `completed`). The token limit or a full context means `length` (Responses: `incomplete` with `incomplete_details.reason: "max_output_tokens"`). Usage reports prompt, completion and **`cached_tokens`**, the reused KV prefix, which makes the KV cache visible to API clients.
+
+**Stream shapes.** Chat Completions: a first chunk with `delta: {role: "assistant", content: ""}`, one chunk per text piece, a last chunk with an empty `delta` and the `finish_reason`, the optional usage chunk, then `data: [DONE]`. Responses: the nine events of W7, each as `event:` plus `data:`.
+
+**Errors.** Always the W8 envelope: 400 invalid input, 401 key, 404 route or model, 405 method, 411 or 413 framing, 500 internal, 503 busy. After streaming has begun the status line is already sent, so a failure becomes `data: {"error": {...}}` (Chat) or an `error` event followed by `response.failed` (Responses), and then the stream ends.
+
+**Parameter policy (D14).**
+
+| Class | Chat Completions | Responses |
+| --- | --- | --- |
+| Honored | `model` (see below), `messages`, `stream`, `stream_options.include_usage`, `max_completion_tokens`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `n` = 1 | `model`, `input`, `instructions`, `stream`, `max_output_tokens`, `temperature`, `top_p` |
+| Extensions | `top_k` | `top_k`, `seed` |
+| Accepted, no effect | `user`, `store`, `metadata`, `service_tier`, `parallel_tool_calls`, `prompt_cache_key`, `safety_identifier` | the same, plus `truncation: "disabled"` |
+| Rejected: 400 naming the field | `tools`, `tool_choice` (other than `none` or `auto`), `functions`, `function_call`, `response_format` (other than `text`), `logprobs`, `top_logprobs`, `logit_bias`, non-zero `frequency_penalty` or `presence_penalty`, `n` above 1, `audio`, `modalities` beyond text, `prediction`, `web_search_options`, `reasoning_effort`, image, audio or file content parts, `tool` and `function` roles | `tools`, `tool_choice` (other than `none` or `auto`), `previous_response_id` (until the optional stateful stretch), `conversation`, `background`, `reasoning`, `include`, `text.format` other than text, `top_logprobs`, `prompt`, `max_tool_calls`, `context_management`, non-text content parts |
+| Ignored | every field not listed, for forward compatibility | the same |
+
+`model` is not matched against the loaded model (D-11): the response reports the served id, which comes from `--model-name` and defaults to the file name without `.gguf`. `GET /v1/models` returns that single model, `GET /v1/models/{id}` returns it or a 404, and `created` is the file's modification time.
+
+**Logging.** One line per request: method, path, status, token counts, milliseconds. Prompts and completions are **never logged** unless `--log-bodies` is given.
+
+---
+
+## 8. Verification strategy
+
+| Layer | What | Oracle | Pass rule |
+| --- | --- | --- | --- |
+| 1. Parser | Synthetic GGUF round trip; **corruption matrix** (bad magic and version, overflowing counts, truncation at every byte of the first 4 KiB, overlap, misalignment, duplicate names) | Our test-support GGUF **writer** | Every case is a typed error; no trap |
+| 1b. Known answers | The three pinned files in Appendix A | Values from section 4.2 | Exact match, including `dataStart + lastEnd == fileSize` |
+| 1c. Large offsets | Synthetic **sparse** GGUF with a tensor above 4 GiB | Hand-computed | Correct read on CPU and GPU (guards 32-bit offset bugs) |
+| 2. Formats | Byte-exact fixtures per type (C3, C4, later C5) | Hand-derived bytes; Double reference | Exact bytes; error metrics within bound |
+| 3. Tokenizer | ≥ 40 strings per model: ASCII, contractions, digits, leading/trailing/repeated spaces, newlines, tabs, emoji, CJK, accents, special tokens; plus random Unicode fuzz | **Golden IDs** from llama.cpp `llama-tokenize` (preferred) or Hugging Face `tokenizers`; round trip | IDs identical; `decode(encode(s)) == s` |
+| 4. Kernels | Each Metal kernel vs its CPU function on random and real-weight slices | CPU oracle | Calibrated per kernel (start at abs 4e-5 + rel 8e-5 as in [P035]); report cosine and max error ([P034]) |
+| 5. Model, CPU vs Metal | Named captures for every layer | CPU oracle | Within calibrated tolerance; **first-divergence report** ([P042]) |
+| 6. KV cache | Cached logits vs full recompute at several positions; cache growth; overflow and rollback errors | Full-prefix recompute ([P040]) | Within 1e-4; counts exact |
+| 7. MoE | Hand-computed 2-expert and 4-expert cases; routing invariants (k distinct ids; weights sum to 1 when renormalized; lowest-index tie-break); CPU vs Metal ids and weights | Hand values; CPU oracle | Ids **exact**; weights within 1e-5 |
+| 8. External | 3 to 5 prompts per model: top-5 logits at the last prompt position and a 32-token greedy continuation | **llama.cpp**, stored as small golden JSON | Top-1 agreement at each checked position; logits within a calibrated tolerance; greedy prefix equal, or the first divergence is explained by a near tie |
+| 9. Smoke | `generate` produces coherent text; `bench` report prints parity status | Human reading | n/a |
+| 10. Server wire | **HTTP parser:** valid requests fed whole and fed one byte at a time give identical results; malformed ones (no CRLF, oversized header, bad or duplicate `Content-Length`, `Transfer-Encoding`, bare LF) are typed errors. **Shapes:** every response and event type encodes all fields the spec requires, with nulls written explicitly (W2, W3, W6, W7); SSE framing; contiguous `sequence_number`. | Required-field lists transcribed from the OpenAPI spec (Appendix C) | Exact |
+| 10b. Server behavior | Streamed deltas concatenated equal the non-streamed text (temperature 0 and a fixed seed); a `stop` string never appears in the output and never splits across events (property test with random token boundaries and multi-byte text); a warm prefix-reuse run equals a cold run and reports `cached_tokens`; a fully cached prompt still returns logits; a client that disconnects mid-stream frees the engine within one token; three concurrent requests serialize; a slow-header client times out. | Our own non-streamed path; a cold run | Text exact; counts exact |
+| 10c. Real clients | Optional and dev-only: the official `openai` Python SDK from `scripts/sdk-smoke/` (`chat.completions` and `responses`, streaming or not, `models.list`, one rejected parameter); `curl` transcripts; the same requests against `llama-server`, diffing **shapes** (keys, event order) and never text. | openai-python; llama-server (D-2) | No client exception; shapes equal, differences listed |
+
+**Parity is rank- and tolerance-based, not bit-exact** (C11).
+
+**Test data policy.** No weights in git. Tests that need a real model read `SWIFTINFER_MODELS`; if a file is absent the test is **skipped with a visible message**, never silently passed. Golden JSON is small and committed. Golden files require a reference run: llama.cpp is not installed here (decision D-2 in section 13).
+
+---
+
+## 9. Milestones
+
+Sizes are relative: **S** small, **M** medium, **L** large, **XL** very large.
+
+```mermaid
+flowchart LR
+  M0 --> M1 --> M2 --> M3 --> M4
+  M4 --> M5
+  M4 --> M6
+  M4 --> M7
+  M5 --> M6
+  M5 --> M8
+  M7 --> M8
+  M8 --> M9 --> M10
+  M6 --> M10
+  M6 --> M11 --> M12
+  M8 -.-> M11
+```
+
+Each milestone is a **vertical slice**: after M4 you have a working CPU engine, after M5 a GPU dense engine, after M8 a GPU MoE engine. The project is useful if stopped at any of those points. M11 and M12 are extensions: M11 needs only M6, and the dotted edge means "scheduled after M8" so that the original request is met first; it can be pulled forward without touching any other milestone.
+
+### M0 · Skeleton and toolchain (S)
+- **Build:** `Package.swift` (6.2, macOS 15, no dependencies); targets as in 6.1; `.gitignore`; `scripts/test.sh`; `swiftinfer metal-info`, which productizes the throwaway probe (device limits, runtime compile, bandwidth, dispatch cost).
+- **Exit:** `swift build` is clean. `scripts/test.sh` is green with one GPU test. `metal-info` reports figures consistent with 4.1 (bandwidth ≥ 300 GB/s, dispatch cost under 5 µs). The import allow-list check fails on a deliberate `import Accelerate`.
+- **Course:** [P000], [P001], [P006].
+
+### M1 · GGUF reader and `inspect` (M)
+- **Build:** `MappedFile`, `ByteReader`, `GGUFFile`, validation (7.1), the test-support GGUF **writer**, `inspect`.
+- **Exit:** the three Appendix A files reproduce every 4.2 value exactly. The corruption matrix passes. The sparse above-4 GiB fixture reads correctly.
+- **Course:** [P036], [P002].
+- **Watch out:** metadata arrays hold about 100,000 strings; measure parse time and parse lazily if it is slow.
+
+### M2 · Tensor formats and CPU dequantization (M)
+- **Build:** `GGMLType`, F16, BF16, Q8_0, Q4_0 decoding and `dot`; byte-exact fixtures; error metrics.
+- **Exit:** every fixture passes; Q8_0 round-trip error is bounded by half a quantization step per element; Q4_0 nibble order is proven by a fixture that would fail with adjacent-pair packing (C4).
+- **Course:** [P029] to [P034].
+
+### M3 · Tokenizer (L)
+- **Build:** BPE from GGUF, byte-to-unicode map, `olmo` and `smollm` pre-tokenizers, special tokens, streaming decoder, `tokenize`.
+- **Exit:** all golden vectors for both models match exactly. Random-Unicode round trip passes. Any pre-tokenizer difference found against llama.cpp is either fixed or recorded as a known limitation with an example.
+- **Course:** [P037].
+- **Gate:** a golden mismatch blocks M4 (risk R1).
+
+### M4 · Dense model on CPU: KV cache, sampling, `generate` (L)
+- **Build:** `ModelConfig`, `ArchSpec` (`llama`), weight binding, `CPUModel.step`, `CPUKVCache`, `Sampler`, `GenerationSession`, `generate --backend cpu`.
+- **Exit (SmolLM2 Q8_0):** a 32-token greedy continuation matches the golden one for 3 prompts, or the first divergence is explained by a near tie. Cached equals full-recompute logits within 1e-4. Text is coherent. Tied head works (C9).
+- **Course:** [P013], [P015], [P016], [P018], [P022], [P023], [P035], [P038] to [P040].
+- **Expectation:** single-digit tokens per second on CPU; it is an oracle.
+
+### M5 · Metal dense backend (XL)
+- **Build:** `MetalContext`, `WeightStore`, `ScratchPlan`, the kernels in the 7.8 catalogue except MoE, `MetalModel`, `check`, capture mode, `--backend metal`.
+- **Exit:** every kernel passes parity. Per-layer captures match the CPU oracle for all 30 layers. Greedy tokens equal the CPU's for 64 steps. **One command buffer per token** is confirmed by a counter. Throughput is **measured** and reported against the section 10 ceiling.
+- **Course:** [P004], [P009], [P010], [P015], [P023], [P041], [P042].
+
+### M6 · KV-cache hardening and ablation (M)
+- **Build:** `--ctx` sizing, budget printout, overflow error, `truncateCache`, **the `chat` REPL with multi-turn `ChatPreset` rendering (7.3) and prefix reuse (7.9)**, `--no-kv-cache`, the head-major versus token-major layout experiment, KV bytes-read accounting, and an optional F16 KV experiment.
+- **Exit:** the ablation timing table (T = 64, 256, 1024) shows the O(T) versus O(T²) trend. The budget formula equals allocated bytes exactly. Overflow and rollback tests pass on both backends. Preset prompts equal golden strings for 3 conversations per model, rendered by a real Jinja engine (for example Python `jinja2` in a throwaway venv, with `trim_blocks` and `lstrip_blocks`). A two-turn `chat` transcript shows the second turn prefilling only the new tokens, with logits equal to a cold run's.
+- **Course:** [P022] to [P025], [P044]. [P028] is optional.
+
+### M7 · MoE on CPU (M)
+- **Build:** `olmoe` `ArchSpec` (whole-vector QK-norm, NEOX RoPE, MHA), router, top-k, expert FFN, weighted combine, slab addressing, `--trace-moe`.
+- **Exit:** the hand-computed tiny MoE passes. A slab slice equals separately dequantized expert weights. OLMoE Q8_0 reproduces golden logits for 2 prompts and the first 8 greedy tokens. Expect about a second per token on CPU.
+- **Course:** none for MoE; adapts [P008] and [P035].
+
+### M8 · MoE on Metal (L)
+- **Build:** QK-norm and NEOX RoPE kernels, `moe_router_topk`, indirect expert GEMVs, `moe_combine`, routing trace.
+- **Exit:** per-layer capture parity, with `ffn_moe_topk` ids **exactly equal** and weights within 1e-5. Greedy tokens equal the CPU's for 32 steps. Throughput measured against the ceiling. **Initiative acceptance (section 1) is met.**
+
+### M9 · Performance and quantization breadth (L, optional)
+- **(a) mandatory for M9:** GEMV optimization pass with a roofline report. Each step records a prediction before the measurement ([P006]): scalar baseline, vectorized loads, multiple rows per simdgroup. Target ≥ 70% of the measured 360 GB/s on large matrices.
+- **(b) mandatory for M9:** **Q4_0 and Q6_K** kernels so the 3.66 GiB OLMoE file runs (C10).
+- **(c) optional:** F16 KV cache; fused RMSNorm+GEMV ([P012], [P043]); batched prefill via GEMM ([P005], [P039]); `MTLBinaryArchive` shader cache.
+- **(d) stretch:** Q4_K/Q5_K and `qwen2`/`qwen3moe` for T2 and T3.
+
+### M10 · Docs and capstone report (M)
+- **Build:** README, `docs/guide/` chapters tracing one token through the code (earlier milestones add their own chapters as they land), a `bench` report in the style of [P047] with explicit limitations.
+- **Exit:** a fresh-clone walkthrough works on this machine from `fetch-models.sh` to generated text.
+
+### M11 · HTTP server and Chat Completions (L) · extension
+- **Prerequisite:** M6 (session, prefix reuse, `chat` presets). It does not need M8: any `DecoderBackend` works.
+- **First task:** a throwaway probe that settles the `[assumed]` items of 7.11 (sockets through `import Foundation`, the effect of `TCP_NODELAY`, `EPIPE` behavior) and records them as `[local]`. If `import Foundation` alone does not expose sockets, allow `Darwin` (a system module, not a dependency) for `Server/` only and say why in the guide.
+- **Build:** `Socket`, `HTTPRequest`, `HTTPResponse`, `SSEWriter`, `Router`, `EngineHost`, `StopMatcher`, `APIError`, `GET /v1/models`, `POST /v1/chat/completions` (JSON and SSE), the parameter policy (7.11), `--api-key`, `serve`, `scripts/sdk-smoke/`, a guide chapter.
+- **Exit:** `curl` works, streamed and not, against SmolLM2 on both backends. Layers 10 and 10b pass for Chat Completions. A second chat turn reports `cached_tokens > 0`. The disconnect test passes. The import allow-list still holds. Where Python is available, the SDK smoke script passes for `chat.completions` and `models.list` (layer 10c).
+- **Watch out:** `SIGPIPE`; partial `write`s (loop until done); Swift's synthesized `Encodable` omits `nil` optionals while the spec requires explicit nulls, so response types write their keys by hand; a slow reader blocking the engine; a stop string split across tokens; a multi-byte character split across tokens.
+- **Course:** none for networking; builds on [P038], [P040] and [P044].
+
+### M12 · Responses API (M) · extension
+- **Prerequisite:** M11.
+- **Build:** `POST /v1/responses`, stateless: `input` as a string or items, `instructions`, the W6 object with every required field, the nine-event stream (W7), `incomplete` on the length limit, `error` and `response.failed` events, and the Responses column of the policy table. **Optional stretch:** `previous_response_id` with a bounded in-memory store (128 responses) and `GET /v1/responses/{id}`; without it `previous_response_id` is a 400 (D-12).
+- **Exit:** layers 10 and 10b cover Responses: event order, contiguous `sequence_number`, and concatenated deltas equal to `output_text.done` equal to the non-streamed text. The SDK smoke script passes `responses.create`, streaming or not.
+- **Watch out:** the spec lists 15 required `Response` fields, including the newly added `access_programs`; re-read the spec at the start of M12 (R17).
+
+---
+
+## 10. Performance model
+
+Decode throughput is bounded by `achievable bandwidth ÷ bytes read per token`. The measured bandwidth is **360 GB/s** `[local]`. Bytes per token are computed from the real tensor sizes in the headers `[header]`.
+
+| Model | Bytes read per token | Bandwidth ceiling | Dispatch-overhead floor | v1 hypothesis |
+| --- | --- | --- | --- | --- |
+| SmolLM2 Q8_0 | **142.9 MB**: 30 layers × 3.76 MB + 30.1 MB LM head | ≈ **2,500** tok/s | ≈ 425 dispatches × 1.9 µs ≈ 0.8 ms ⇒ ≤ ~1,200 | ≥ 300 tok/s |
+| OLMoE Q8_0 | **1.259 GB**: 16 × (17.8 MB attention + 53.5 MB experts + 0.5 MB router) + 109.5 MB LM head | ≈ **286** tok/s | ≈ 290 dispatches ⇒ ~0.55 ms | ≥ 100 tok/s |
+| OLMoE Q4_0 | **0.697 GB**: 16 × 38.3 MB + 84.5 MB Q6_K LM head | ≈ **516** tok/s | as above | ≥ 180 tok/s after M9 |
+
+The OLMoE expert term is `8 experts × 3 matrices × (2048 × 1024 × 34/32) B = 53.5 MB` per layer, which is 1/8 of the 427.9 MB of expert weights in that layer.
+
+**KV traffic adds to this and grows with context.** At context `T`, each token also reads `2 · L · T · Hkv · dh · 4` bytes. OLMoE (MHA) reads 262 MB at `T = 1,000`, about 21% on top of the weights. SmolLM2 (GQA, 3 KV heads) reads 46 MB at the same context.
+
+These are **hypotheses to be falsified by measurement**, not promises. Reporting rules from [P044] and [P047]: release builds only; prefill and decode reported separately; time to first token reported; modeled bytes never presented as measured.
+
+**Serving adds latency, not bandwidth pressure.** Per streamed token the server does one JSON encode and one `write`, microseconds `[assumed]` (measured at M11), against a decode step of milliseconds. **Time to first token** is dominated by prefill, which D6 runs at decode speed: a 2,000-token prompt at the 300 tok/s hypothesis costs about 6.7 s. Prefix reuse (7.9) is therefore the main latency tool for chat clients that resend the whole conversation, and batched prefill (M9c) is the other.
+
+---
+
+## 11. Risks and mitigations
+
+| ID | Risk | Impact | Mitigation / tripwire |
+| --- | --- | --- | --- |
+| R1 | **Tokenizer mismatch is silent.** Output is plausible but wrong. ICU categories and llama.cpp's tables may disagree on rare codepoints. | High | Golden IDs, Unicode fuzz, plan B scanner. **A golden mismatch blocks M4.** |
+| R2 | **Convention bugs** (C1 to C10): Q4_0 nibble order, RoPE pairing, dimension order, QK-norm width, renormalization. | High | One named test per ledger row; per-layer captures; fixtures derived from source. |
+| R3 | **Parity expectations too strict.** llama.cpp quantizes activations (C11) and sums in a different order. | Medium | Rank- and tolerance-based criteria, calibrated at M4 and M5. Never promise bit-exact. |
+| R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | Decide D-2 before M3. Fallback: the user supplies golden files; otherwise milestones M3, M4, M7 lose their external check and state it plainly. |
+| R5 | **Test infrastructure on CLT-only.** XCTest is absent; Swift Testing needs a flag. | Low | `scripts/test.sh` (verified workaround). Installing Xcode later changes nothing. |
+| R6 | **Runtime shader compile time** at startup. | Low–Medium | Measure at M0 and M5; lazy pipelines; `MTLBinaryArchive` if needed. |
+| R7 | **32-bit offsets** in kernels break above 4 GiB. | High | Verified that the GPU can address above 4 GiB `[local]`. Use `ulong` for byte offsets; sparse-file test (layer 1c). |
+| R8 | **Page-in cost.** The first token of a cold 7 GB file is slow. | Low | Document; `--warmup` pre-touches pages. |
+| R9 | **Swift 6 strict-concurrency friction** with Metal and Foundation types. | Low | Single-threaded engine, no global mutable state. The server (M11) adds threads, but the engine is reachable only through `EngineHost`'s lock. Fallback: language mode 5 per target. Tripwire: more than a day lost to concurrency diagnostics. |
+| R10 | **Scope creep** (architectures, quant types, tokenizers). | Medium | The section 2 matrix is the contract. No new architecture before M8 closes. |
+| R11 | **CPU oracle too slow for OLMoE.** | Low | Row-parallel GEMV (deterministic); short golden prompts. |
+| R12 | **Kernel speed far below the roofline.** | Low (v1) | Acceptable for v1; M9 owns it; report honestly. |
+| R13 | **Licensing.** The course is Apache-2.0; llama.cpp is MIT (per its Homebrew formula `[local]`). | Medium | Write original code; both projects are read for conventions only. Keep the upstream license header on any adapted snippet. Check each model's license; never redistribute weights. |
+| R14 | **Upstream drift.** llama.cpp `master` moves. | Low | Conventions are dated 2026-12-09. Re-verify against the producing llama.cpp version when a model fails to match. |
+| R15 | **HTTP parsing bugs** in hand-written code: request smuggling, unbounded reads, slow clients. | Medium | Hard limits and timeouts (7.11); conflicting `Content-Length` is rejected; byte-at-a-time parser tests; loopback bind by default. The docs say plainly that this is not a hardened server. |
+| R16 | **Client incompatibility.** Real SDKs may rely on fields or framing the spec does not spell out. | Medium | Spec-derived required-field tests (layer 10); SDK smoke test and `llama-server` shape diff (layer 10c); explicit nulls. |
+| R17 | **API drift.** The spec is at 2.3.0 and `Response` already has newly required fields. | Low–Medium | Pin the spec hash in Appendix C; re-read it at the start of M11 and M12; unknown request fields are ignored, so new SDK parameters do not break us. |
+| R18 | **Stop-string and UTF-8 bugs** that corrupt streamed text. | Medium | One component (`StopMatcher`) plus the 7.3 assembler; property tests with random token boundaries. |
+| R19 | **Long prompts block everyone.** Prefill runs at decode speed (D6) and one request is served at a time. | Medium (UX) | Prefix reuse; `--max-waiting` with 503; document it; batched prefill (M9c) is the fix. |
+
+---
+
+## 12. Engineering conventions
+
+These keep the code educational:
+
+- **English only** for code comments, docs and commit messages (`AGENTS.md`).
+- **One concept per file**, aiming under about 300 lines. Each file's header comment names the course lesson it follows and the llama.cpp behavior it must match.
+- **Plain loops** in the CPU reference. No clever generics, no protocol hierarchies beyond `DecoderBackend`. A Metal kernel's CPU oracle has the same name with a `cpu` prefix.
+- **Typed errors** with actionable messages (`GGUFError`, `TokenizerError`, `ModelError`). No `fatalError` and no `try!` in library code; validate at the trust boundary.
+- **`unsafe` pointers only in `MappedFile` and the Metal buffer views**, each marked with a comment explaining the invariant.
+- **Every convention gets a name** (C1 to C15) used in comments and test names, so a failing test points at the ledger row.
+- **Measure before optimizing**: each optimization records a prediction, a measurement and a verdict in `docs/guide/`.
+- **Imports allow-list** (`Foundation`, `Metal`, and `Testing` in tests), enforced by `scripts/test.sh`.
+- **Honest labels** ([P047]): a CPU run is never called a Metal run; modeled numbers are never called measurements.
+- **Server code never logs request or response bodies** unless `--log-bodies` is given, and it binds to loopback unless told otherwise.
+- **Wire types are tested against the spec's required lists**, with nulls written explicitly (layer 10).
+
+---
+
+## 13. Open decisions
+
+None of these block starting M0. Each has a default; flip any of them and the plan adjusts.
+
+| # | Decision | Default | Cost of changing later |
+| --- | --- | --- | --- |
+| D-1 | Minimum macOS | **15** (matches the course; `bfloat` needs 14) | Low |
+| D-2 | **Reference oracle:** install llama.cpp as a **dev-only** tool for golden outputs. The Homebrew formula `llama.cpp` exists (stable 1.1.1, MIT, not installed here) `[local]`. Which binaries it ships (`llama-tokenize`, `llama-cli`, `llama-eval-callback`) is `[assumed]`; check right after installing. | **Yes.** It is not a build or runtime dependency. | Without it, M3, M4 and M7 lose their external check (R4). |
+| D-3 | v1 quantization scope | **F32, F16, BF16, Q8_0**; Q4_0 and Q6_K at M9 | Low; M9 is additive |
+| D-4 | Chat templates | **Hard-coded presets**, no Jinja | Low |
+| D-5 | Code organization | **One library target** | Medium (splitting later needs `public` annotations) |
+| D-6 | Swift language mode | **Swift 6** (the course's default); per-target fallback to 5 | Low |
+| D-7 | Model delivery | `scripts/fetch-models.sh` with pinned SHA-256; `models/` git-ignored | Low |
+| D-8 | CPU threading | Allow `concurrentPerform` in the CPU GEMV only | Low |
+| D-9 | **Server extension** (M11, M12): include it, scheduled after the M8 cut line | **Yes.** It needs only M6, so it can move earlier. | Low: it adds a folder, two milestones and one CLI command |
+| D-10 | HTTP transport | **BSD sockets via Foundation**, one thread per connection | Medium: swapping it touches only `Socket` and the accept loop |
+| D-11 | A request `model` that differs from the served id | **Serve anyway**; the response reports the real id. Alternative: 404 `model_not_found`. | Low |
+| D-12 | Stateful Responses (`previous_response_id`, `GET /v1/responses/{id}`) | **Optional stretch** in M12; stateless first | Low |
+| D-13 | The SDK smoke test needs Python and `pip install openai` in a throwaway venv | **Optional and dev-only** (`scripts/sdk-smoke/`); never a build dependency | None |
+
+---
+
+## 14. References
+
+**Course** (read-only submodule, pinned): [Anatomy of One Token](../../vendors/inference-school/docs/ONE-TOKEN.md), [Curriculum](../../vendors/inference-school/docs/CURRICULUM.md), and the problems linked below.
+
+**Upstream sources read on 2026-12-09** (`master` moves; see R14):
+
+- ggml GGUF spec: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
+- llama.cpp, `src/llama-model.cpp` (`llama_model_rope_type`), `src/llama-graph.cpp` (`build_moe_ffn`), `src/models/{olmoe,qwen3moe,qwen2moe,llama}.cpp`, `src/llama-vocab.cpp` (pre-tokenizer regexes), `src/unicode.cpp` (`unicode_regex_split`), `ggml/src/ggml-common.h` (block structs), `ggml/src/ggml-quants.c` (`dequantize_row_*`), `ggml/src/ggml-cpu/ggml-cpu.c` (`vec_dot_type`), `gguf-py/gguf/constants.py` (key and tensor names): <https://github.com/ggml-org/llama.cpp>
+
+**OpenAI API, HTTP and template sources read on 2026-12-09** (extension; section 4.5):
+
+- OpenAI OpenAPI spec, `openapi.yaml`, version 2.3.0: <https://github.com/openai/openai-openapi>
+- openai-python, `src/openai/_streaming.py` (SSE decoding): <https://github.com/openai/openai-python>
+- llama.cpp server documentation, `tools/server/README.md`: <https://github.com/ggml-org/llama.cpp/tree/master/tools/server>
+- RFC 9110, section 10.1.1, and RFC 9112, sections 6 and 7: <https://www.rfc-editor.org/rfc/rfc9110> and <https://www.rfc-editor.org/rfc/rfc9112>
+- Chat templates: `tokenizer_config.json` of `HuggingFaceTB/SmolLM2-135M-Instruct` and `allenai/OLMoE-1B-7B-0924-Instruct` on Hugging Face.
+
+[P000]: ../../vendors/inference-school/Problems/000-start-here/README.md
+[P001]: ../../vendors/inference-school/Problems/001-vector-dot/README.md
+[P002]: ../../vendors/inference-school/Problems/002-tensor-storage-and-strides/README.md
+[P004]: ../../vendors/inference-school/Problems/004-matrix-vector-multiplication/README.md
+[P005]: ../../vendors/inference-school/Problems/005-matrix-matrix-multiplication/README.md
+[P006]: ../../vendors/inference-school/Problems/006-roofline-measurement/README.md
+[P008]: ../../vendors/inference-school/Problems/008-swiglu-feed-forward/README.md
+[P009]: ../../vendors/inference-school/Problems/009-stable-softmax/README.md
+[P010]: ../../vendors/inference-school/Problems/010-rmsnorm/README.md
+[P011]: ../../vendors/inference-school/Problems/011-residual-stream-precision/README.md
+[P012]: ../../vendors/inference-school/Problems/012-fused-rmsnorm-gemv/README.md
+[P013]: ../../vendors/inference-school/Problems/013-embedding-lookup/README.md
+[P015]: ../../vendors/inference-school/Problems/015-rope/README.md
+[P016]: ../../vendors/inference-school/Problems/016-causal-attention/README.md
+[P018]: ../../vendors/inference-school/Problems/018-mha-mqa-gqa/README.md
+[P019]: ../../vendors/inference-school/Problems/019-online-attention/README.md
+[P022]: ../../vendors/inference-school/Problems/022-preallocate-and-append-kv/README.md
+[P023]: ../../vendors/inference-school/Problems/023-cached-single-token-attention/README.md
+[P024]: ../../vendors/inference-school/Problems/024-kv-layout-shootout/README.md
+[P025]: ../../vendors/inference-school/Problems/025-shared-kv-heads/README.md
+[P028]: ../../vendors/inference-school/Problems/028-quantized-kv-cache/README.md
+[P029]: ../../vendors/inference-school/Problems/029-symmetric-int8-quantization/README.md
+[P031]: ../../vendors/inference-school/Problems/031-pack-unpack-int4/README.md
+[P034]: ../../vendors/inference-school/Problems/034-quantization-error-propagation/README.md
+[P035]: ../../vendors/inference-school/Problems/035-decoder-transformer-block/README.md
+[P036]: ../../vendors/inference-school/Problems/036-model-weight-format/README.md
+[P037]: ../../vendors/inference-school/Problems/037-byte-bpe-tokenization/README.md
+[P038]: ../../vendors/inference-school/Problems/038-logits-and-sampling/README.md
+[P039]: ../../vendors/inference-school/Problems/039-prompt-prefill/README.md
+[P040]: ../../vendors/inference-school/Problems/040-autoregressive-decode/README.md
+[P041]: ../../vendors/inference-school/Problems/041-buffer-reuse-and-memory-planning/README.md
+[P042]: ../../vendors/inference-school/Problems/042-checkpoint-parity-and-first-divergence/README.md
+[P043]: ../../vendors/inference-school/Problems/043-fused-qkv/README.md
+[P044]: ../../vendors/inference-school/Problems/044-prefill-decode-profiling/README.md
+[P047]: ../../vendors/inference-school/Problems/047-capstone-inference-engine/README.md
+
+---
+
+## Appendix A: pinned artifacts and known-answer values
+
+Files verified on 2026-12-09. Hugging Face repositories can be re-uploaded, so `scripts/fetch-models.sh` must verify SHA-256 before any test relies on a known answer.
+
+| File | Repo revision | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| `SmolLM2-135M-Instruct-Q8_0.gguf` (`bartowski/SmolLM2-135M-Instruct-GGUF`) | `09816acd5d99df7be770d85ea30822623dab342c` | 144,811,360 | `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83` |
+| `olmoe-1b-7b-0924-instruct-q8_0.gguf` (`allenai/OLMoE-1B-7B-0924-Instruct-GGUF`) | `02ab6ea6894a8418eb14f6d8ee1bfb08bd298080` | 7,359,943,136 | `d089e8b12dee00764c1783f6c557a2ddd1f680ffb0d22b44ad28ef25f8909c66` |
+| `olmoe-1b-7b-0924-instruct-q4_0.gguf` (same repo) | `02ab6ea6894a8418eb14f6d8ee1bfb08bd298080` | 3,928,037,856 | `361e8d83f0820e50d0ed1a13b10586ed9f476d99dcaf6aafd14f07e11840b22b` |
+
+Download URLs follow `https://huggingface.co/<repo>/resolve/<revision>/<file>`; pinning the revision makes the URL immutable.
+
+**Known answers for M1 tests** (exact; `GGUF version 3`, `general.alignment` absent so 32):
+
+| | SmolLM2 Q8_0 | OLMoE Q8_0 | OLMoE Q4_0 |
+| --- | --- | --- | --- |
+| Tensor count | 272 | 195 | 195 |
+| Metadata key count | 37 | 38 | n/a |
+| Tensor-info section ends at byte | 1,785,944 | 1,782,235 | n/a |
+| Data section starts at byte | 1,785,952 | 1,782,240 | 1,782,240 |
+| Type histogram | F32 61, Q8_0 211 | F32 81, Q8_0 114 | F32 81, Q4_0 113, Q6_K 1 |
+| Last tensor (`output_norm.weight`) offset | 143,023,104 | 7,358,152,704 | 3,926,247,424 |
+| `token_embd.weight` | dims `[576, 49152]`, Q8_0, offset 0 | dims `[2048, 50304]`, Q8_0, offset 0 | dims `[2048, 50304]`, Q4_0, offset 0 |
+| Selected tensor | `blk.0.attn_k.weight` dims `[576, 192]` | `blk.0.ffn_gate_exps.weight` dims `[2048, 1024, 64]`, offset 252,076,032 | `output.weight` dims `[2048, 50304]`, Q6_K |
+| `output.weight` | **absent** | present, Q8_0 | present, **Q6_K** |
+
+## Appendix B: tensor name map (supported architectures) `[header]`
+
+| Role | GGUF name (`blk.N.` prefix for per-layer) | Dims as stored | Type seen |
+| --- | --- | --- | --- |
+| Token embedding | `token_embd.weight` | `[n_embd, n_vocab]` | quantized |
+| Final norm | `output_norm.weight` | `[n_embd]` | F32 |
+| LM head (optional) | `output.weight` | `[n_embd, n_vocab]` | quantized |
+| Attention norm | `blk.N.attn_norm.weight` | `[n_embd]` | F32 |
+| Q, K, V | `blk.N.attn_q.weight`, `attn_k.weight`, `attn_v.weight` | `[n_embd, n_head·dh]`, `[n_embd, n_kv·dh]`, same | quantized |
+| Attention output | `blk.N.attn_output.weight` | `[n_head·dh, n_embd]` | quantized |
+| QK-norm (`olmoe`) | `blk.N.attn_q_norm.weight`, `attn_k_norm.weight` | `[n_embd]` | F32 |
+| FFN norm | `blk.N.ffn_norm.weight` | `[n_embd]` | F32 |
+| Dense FFN | `blk.N.ffn_gate.weight`, `ffn_up.weight`, `ffn_down.weight` | `[n_embd, n_ff]`, same, `[n_ff, n_embd]` | quantized |
+| MoE router | `blk.N.ffn_gate_inp.weight` | `[n_embd, n_expert]` | **F32** |
+| MoE experts | `blk.N.ffn_gate_exps.weight`, `ffn_up_exps.weight`, `ffn_down_exps.weight` | `[n_embd, n_ff, n_expert]`, same, `[n_ff, n_embd, n_expert]` | quantized |
+
+## Appendix C: OpenAI wire examples
+
+**Spec snapshot.** `openapi.yaml` from <https://github.com/openai/openai-openapi> (`master`), spec version **2.3.0**, 4,454,980 bytes, SHA-256 `8e809de2c6ade424829eb6cd6e042b2efb60d09dff55e6b34a56c771a6cc35b0`, fetched 2026-12-09. The file moves: M11 and M12 re-fetch it, compare the hash, and re-read the required lists of section 4.5 if it changed (R17).
+
+**What was checked.** Every JSON object below, and a few siblings (27 objects in all), was validated against its schema in that file by a throwaway standard-library script that resolves `$ref`, `allOf`, `oneOf` and `anyOf` and checks types, enums and required fields. All 27 passed. Twelve negative controls, each deleting one required field, were all rejected, so the checker can fail `[local]`. The check also caught a mistake in an earlier draft of this document: a stream choice does **not** require `finish_reason` (W3). M11 turns the required lists into Swift tests (layer 10). All examples use the model id `smollm2-135m-instruct-q8_0`.
+
+### C.1 Chat Completions
+
+Request:
+
+```json
+{
+  "model": "smollm2-135m-instruct-q8_0",
+  "messages": [
+    {"role": "system", "content": "Answer in one short sentence."},
+    {"role": "user", "content": "Name a primary color."}
+  ],
+  "max_completion_tokens": 32,
+  "temperature": 0,
+  "stop": ["\n\n"],
+  "stream": false
+}
+```
+
+Response:
+
+```json
+{
+  "id": "chatcmpl-9f2c1a7e5b3d4c08",
+  "object": "chat.completion",
+  "created": 1796817600,
+  "model": "smollm2-135m-instruct-q8_0",
+  "choices": [
+    {
+      "index": 0,
+      "message": {"role": "assistant", "content": "Red is a primary color.", "refusal": null},
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 38,
+    "completion_tokens": 7,
+    "total_tokens": 45,
+    "prompt_tokens_details": {"cached_tokens": 0}
+  }
+}
+```
+
+Streaming, as sent on the wire, for a request with `"stream": true` and `"stream_options": {"include_usage": true}`. The usage chunk exists only with `include_usage`, and there is one content chunk per text piece (one is shown):
+
+```text
+data: {"id":"chatcmpl-9f2c1a7e5b3d4c08","object":"chat.completion.chunk","created":1796817600,"model":"smollm2-135m-instruct-q8_0","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-9f2c1a7e5b3d4c08","object":"chat.completion.chunk","created":1796817600,"model":"smollm2-135m-instruct-q8_0","choices":[{"index":0,"delta":{"content":"Red"},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-9f2c1a7e5b3d4c08","object":"chat.completion.chunk","created":1796817600,"model":"smollm2-135m-instruct-q8_0","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"chatcmpl-9f2c1a7e5b3d4c08","object":"chat.completion.chunk","created":1796817600,"model":"smollm2-135m-instruct-q8_0","choices":[],"usage":{"prompt_tokens":38,"completion_tokens":7,"total_tokens":45}}
+
+data: [DONE]
+```
+
+### C.2 Responses
+
+Requests, string form and item form:
+
+```json
+{"model": "smollm2-135m-instruct-q8_0", "instructions": "Answer in one short sentence.", "input": "Name a primary color.", "max_output_tokens": 32, "temperature": 0, "stream": false}
+```
+
+```json
+{
+  "model": "smollm2-135m-instruct-q8_0",
+  "input": [
+    {"role": "user", "content": "Name a primary color."},
+    {"role": "assistant", "content": "Red is a primary color."},
+    {"role": "user", "content": [{"type": "input_text", "text": "And another?"}]}
+  ]
+}
+```
+
+Response for the first request:
+
+```json
+{
+  "id": "resp_3a7d19c2e84b4f61",
+  "object": "response",
+  "created_at": 1796817600,
+  "status": "completed",
+  "completed_at": 1796817601,
+  "error": null,
+  "incomplete_details": null,
+  "instructions": "Answer in one short sentence.",
+  "max_output_tokens": 32,
+  "model": "smollm2-135m-instruct-q8_0",
+  "output": [
+    {
+      "id": "msg_c41e0b9d7a2f4835",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "content": [{"type": "output_text", "text": "Red is a primary color.", "annotations": [], "logprobs": []}]
+    }
+  ],
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "temperature": 0,
+  "top_p": 1,
+  "tool_choice": "auto",
+  "tools": [],
+  "metadata": {},
+  "usage": {
+    "input_tokens": 38,
+    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+    "output_tokens": 7,
+    "output_tokens_details": {"reasoning_tokens": 0},
+    "total_tokens": 45
+  },
+  "access_programs": null
+}
+```
+
+On the token limit the status is `incomplete` with `incomplete_details: {"reason": "max_output_tokens"}` and the last event is `response.incomplete`. On an engine failure the response has `status: "failed"` and `error: {"code": "server_error", "message": "..."}`, and the last event is `response.failed`.
+
+Streaming, as sent on the wire. Events 0, 1 and 9 embed the full response object, written here as `<response ...>`: the object above, with `status: "in_progress"`, `completed_at: null`, `output: []` and `usage: null` for events 0 and 1.
+
+```text
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":<response, in progress>}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":<response, in progress>}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_c41e0b9d7a2f4835","type":"message","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg_c41e0b9d7a2f4835","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_c41e0b9d7a2f4835","output_index":0,"content_index":0,"delta":"Red","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_c41e0b9d7a2f4835","output_index":0,"content_index":0,"delta":" is a primary color.","logprobs":[]}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":6,"item_id":"msg_c41e0b9d7a2f4835","output_index":0,"content_index":0,"text":"Red is a primary color.","logprobs":[]}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":7,"item_id":"msg_c41e0b9d7a2f4835","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Red is a primary color.","annotations":[],"logprobs":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":8,"output_index":0,"item":{"id":"msg_c41e0b9d7a2f4835","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Red is a primary color.","annotations":[],"logprobs":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":9,"response":<response, completed>}
+```
+
+### C.3 Models and errors
+
+```json
+{"object": "list", "data": [{"id": "smollm2-135m-instruct-q8_0", "object": "model", "created": 1796774400, "owned_by": "swiftinfer"}]}
+```
+
+```json
+{
+  "error": {
+    "message": "Unsupported parameter: 'tools'. This server does not implement tool calling.",
+    "type": "invalid_request_error",
+    "param": "tools",
+    "code": "unsupported_parameter"
+  }
+}
+```
+
+## Revision history
+
+| Revision | Date | Change |
+| --- | --- | --- |
+| 1 | 2026-12-09 | Initial plan, M0 to M10. |
+| 2 | 2026-12-09 | Added the OpenAI-compatible server (M11, M12; sections 2, 4.5, 7.11, D12 to D14, layer 10 in section 8, R15 to R19, D-9 to D-13, Appendix C) after the question whether Chat Completions and Responses endpoints were planned (they were not). Moved the `chat` REPL and multi-turn presets from M10 to M6, where prefix reuse already needed them. Changed C14 so that user text never parses as special tokens. The M8 cut line and the five acceptance items are unchanged. |

@@ -1,0 +1,3 @@
+[submodule "vendors/inference-school"]
+	path = vendors/inference-school
+	url = https://github.com/videlalvaro/inference-school.git
