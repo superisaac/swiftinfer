@@ -113,6 +113,20 @@ struct GGUFInspectTests {
         #expect(text.contains("Minority: blk.0.ffn_down.weight"))
     }
 
+    @Test("it warns about formats this build cannot decode, naming the tensors only when there are few")
+    func undecodableFormats() throws {
+        let text = try report(Self.tinyModel())
+        #expect(text.contains("this build cannot decode Q6_K × 1: blk.0.ffn_down.weight, so the model cannot be run yet"))
+
+        var builder = Self.tinyModel()
+        builder.tensors = (0..<4).map { TensorSpec("blk.\($0).ffn_down.weight", dims: [256, 2], type: .q6_K) } + [
+            TensorSpec("blk.0.attn_q.weight", dims: [256, 2], type: .q4_K),
+            TensorSpec("token_embd.weight", dims: [64, 4], type: .q8_0),
+        ]
+        // Types are listed in id order, tensors are named only when three or fewer share a type.
+        #expect(try report(builder).contains("this build cannot decode Q4_K × 1: blk.0.attn_q.weight; Q6_K × 4, so the model cannot be run yet"))
+    }
+
     @Test("a file with an output head and one quantization format has no warnings")
     func noWarnings() throws {
         var builder = Self.tinyModel()

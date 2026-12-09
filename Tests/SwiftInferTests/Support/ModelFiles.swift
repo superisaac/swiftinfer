@@ -52,8 +52,22 @@ enum ModelFiles {
 
     static func isAvailable(_ model: PinnedModel) -> Bool { url(for: model) != nil }
 
+    /// The complete file, never a header-only copy: a file of the pinned size directly in the models directory.
+    /// (A header copy has the true size too, but it lives in `headers/` and is mostly holes.)
+    static func fullURL(for model: PinnedModel) -> URL? {
+        let url = directory.appendingPathComponent(model.fileName)
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? nil
+        return size == model.fileSize ? url : nil
+    }
+
+    static func isFull(_ model: PinnedModel) -> Bool { fullURL(for: model) != nil }
+
     /// Message for `.enabled(if:)`: says how to get the file.
     static func hint(_ model: PinnedModel) -> Comment {
         "\(model.fileName) is not in \(directory.path); run scripts/fetch-models.sh (headers or get)"
+    }
+
+    static func fullHint(_ model: PinnedModel) -> Comment {
+        "the complete \(model.fileName) is not in \(directory.path); run scripts/fetch-models.sh get"
     }
 }

@@ -203,6 +203,16 @@ private func warnings(for file: GGUFFile) -> [String] {
         }
         notes.append(note)
     }
+    // Formats without a CPU decoder in this build: the model cannot be run until they exist.
+    let undecodable = Dictionary(grouping: file.tensors.filter { !$0.type.hasCPUDecoder }, by: \.type)
+    if !undecodable.isEmpty {
+        let parts = undecodable.keys.sorted { $0.rawValue < $1.rawValue }.map { type -> String in
+            let tensors = undecodable[type]!
+            let names = tensors.count <= 3 ? ": " + tensors.map { printable($0.name) }.joined(separator: ", ") : ""
+            return "\(type.name) × \(tensors.count)\(names)"
+        }
+        notes.append("this build cannot decode \(parts.joined(separator: "; ")), so the model cannot be run yet")
+    }
     if file.trailingByteCount > 0 {
         notes.append("\(groupedDigits(file.trailingByteCount)) bytes follow the last tensor (the directory does not describe them)")
     }
