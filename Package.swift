@@ -20,6 +20,11 @@ let package = Package(
             resources: [.copy("Shaders")]
         ),
         .executableTarget(name: "SwiftInferCLI", dependencies: ["SwiftInfer"]),
-        .testTarget(name: "SwiftInferTests", dependencies: ["SwiftInfer"]),
+        .testTarget(
+            name: "SwiftInferTests",
+            dependencies: ["SwiftInfer"],
+            // Fixtures/ holds the golden vectors. Tests read them by path, as they read the model files, so SwiftPM
+            // must not treat the folder as unhandled resources.
+            exclude: ["Fixtures"]),
     ]
 )

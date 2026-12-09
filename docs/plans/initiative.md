@@ -7,7 +7,7 @@
 | Status | **Accepted; implementation under way** (started 2026-12-09, one commit per milestone). The [progress tracker](#progress-tracker) is the source of truth. |
 | Date | 2026-12-09 |
 | Reference course | [`vendors/inference-school`](../../vendors/inference-school/README.md), Apache-2.0, submodule revision `c878357a8ca863b45c0b2f817d74656b6bedce29` |
-| Target machine | Apple M2 Max, 32 GB, macOS 26.6.2, Swift 6.4, **Command Line Tools only (no Xcode)** |
+| Target machine | Apple M2 Max, 32 GB, macOS 26.6.2. Toolchains: **Xcode 27.2 (Swift 6.4.2) with the Metal Toolchain**, installed during M2 and now the development default, and the **Command Line Tools (Swift 6.4)**, still installed and still supported as the minimum. See [section 4.1a](#41a-toolchain-update-xcode-and-the-metal-toolchain-local). |
 
 **Evidence tags.** Claims in this document carry one of these tags so you can tell what was checked and what was not.
 
@@ -23,7 +23,7 @@
 - [x] **M0** Skeleton and toolchain
 - [x] **M1** GGUF reader and `inspect`
 - [x] **M2** Tensor formats and CPU dequantization
-- [ ] **M3** Tokenizer
+- [x] **M3** Tokenizer
 - [ ] **M4** Dense model on CPU: KV cache, sampling, `generate`
 - [ ] **M5** Metal dense backend
 - [ ] **M6** KV-cache hardening, ablation, and `chat`
@@ -62,7 +62,7 @@ Every capability is built twice: a readable Swift **CPU reference** (the oracle)
 
 | | Supported |
 | --- | --- |
-| **v1 (M0 to M8)** | Apple Silicon, macOS 15+. GGUF v3 little-endian. Architectures `llama` (dense, GQA, tied or untied LM head) and `olmoe` (MoE). Tensor types F32, F16, BF16, **Q8_0**. GPT-2-style byte-level BPE tokenizer with pre-tokenizers `olmo`/`gpt-2` and `smollm`. Batch size 1. Greedy, temperature, top-k, top-p sampling with a seed. F32 KV cache. CPU oracle and Metal backends. CLI. |
+| **v1 (M0 to M8)** | Apple Silicon, macOS 15+. GGUF v3 little-endian. Architectures `llama` (dense, GQA, tied or untied LM head) and `olmoe` (MoE). Tensor types F32, F16, BF16, **Q8_0**. GPT-2-style byte-level BPE tokenizer with the pre-tokenizers `olmo` and `smollm` (any other `tokenizer.ggml.pre` name, `gpt-2` included, is refused with a typed error). Batch size 1. Greedy, temperature, top-k, top-p sampling with a seed. F32 KV cache. CPU oracle and Metal backends. CLI. |
 | **Later (M9, optional)** | **Q4_0 and Q6_K** (needed to run the 3.7 GiB OLMoE file, see C10), simdgroup-optimized kernels with a roofline report, F16 KV cache, batched prefill. Stretch: Q4_K/Q5_K, `qwen2` and `qwen3moe` architectures, SentencePiece tokenizer. |
 | **Server (M11, M12)** | One loaded model, one generation at a time, text only: `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/responses`, each with JSON and SSE streaming. Loopback by default, optional bearer key. Optional stretch: stateful Responses (`previous_response_id`). |
 | **Not planned** | Training or fine-tuning. Batching, continuous batching, speculative decoding (course prototypes P045 and P046 stay course-only). Paged, ring or quantized KV caches (P026 to P028). Jinja chat templates. Multimodal. Non-Apple GPUs. Big-endian GGUF. IQ and ternary quant types. Matching llama.cpp's speed or feature set. In the server: tool or function calling, structured outputs (`response_format`), logprobs, embeddings, image or audio input, `n > 1`, concurrent generation, TLS, CORS, rate limits or accounts. Requests that use them get an explicit HTTP 400, never a silent ignore. |
@@ -99,7 +99,7 @@ Specific gaps that shaped the design `[local]`:
 - **G3. Course-specific quantization.** P031 uses two's-complement nibbles packed as adjacent pairs plus a separate Float32 scale array. GGUF blocks are different (C3, C4), so the course kernel `fused_q4_gemv` cannot be reused.
 - **G4. One-shot Metal pipelines.** The pipeline we read in detail (`MetalGEMVPipeline.multiply`) creates its buffers per call, commits and calls `waitUntilCompleted`. The capstone itself reports per-call Metal allocation and waits and rejects them as a backend design. We need persistent pipelines, device-resident weights and one command buffer per token.
 - **G5. Redundant attention kernel.** P023 assigns one thread per output feature and recomputes the full Q·K dot product in every thread. Good for teaching, wasteful for an engine.
-- **G6. Tests need XCTest.** The course's tests import XCTest, which is not installed on this machine (section 4.1).
+- **G6. Tests need XCTest.** The course's tests import XCTest. It was absent when this plan was written (Command Line Tools only); Xcode, installed later, provides it (section 4.1a). Our tests stay on Swift Testing, which runs on both toolchains.
 
 The course remains the **conceptual spine**: every milestone below names the lessons it builds on, and we keep its vocabulary (prefill, decode, residual stream, captures).
 
@@ -109,7 +109,7 @@ The course remains the **conceptual spine**: every milestone below names the les
 
 ### 4.1 This machine `[local]`
 
-These results came from throwaway probes kept **outside the repo** (a Metal feasibility program, a scratch SwiftPM package, a GGUF header dumper). M0's `metal-info` and M1's `inspect` reproduce them as supported features, so the evidence stays re-checkable.
+These results came from throwaway probes kept **outside the repo** (a Metal feasibility program, a scratch SwiftPM package, a GGUF header dumper). M0's `metal-info` and M1's `inspect` reproduce them as supported features, so the evidence stays re-checkable. **The table below is the Command Line Tools baseline, probed before Xcode was installed. It is still the supported minimum; section 4.1a records what changed afterwards.**
 
 | Fact | Result |
 | --- | --- |
@@ -122,9 +122,36 @@ These results came from throwaway probes kept **outside the repo** (a Metal feas
 | Zero-copy weights | A **5 GiB + 12,345 B** read-only private `mmap`, wrapped with `makeBuffer(bytesNoCopy:)` (length rounded up to a page), was accepted. A GPU read through `setBuffer(offset:)` at byte **4,831,838,240** (above 4 GiB) returned the right value. |
 | Memory bandwidth | 1 GiB streaming read: **best 363 GB/s, mean 357 GB/s** (spec: 400 GB/s). M0's `metal-info` later measured a best of 349 to 358 GB/s over six runs. |
 | Dispatch overhead | 1,000 dependent dispatches in one encoder: **1.1 µs GPU, 1.9 µs wall** each. M0's `metal-info` later measured 1.1 to 2.3 µs GPU and 1.3 to 2.5 µs wall over seven runs, so read this as "a couple of microseconds". |
-| Not installed | llama.cpp, ollama. No `.gguf` files on disk. |
+| Not installed | ollama. When this baseline was probed, also llama.cpp and every `.gguf` file; the pinned models were fetched in M1 and M2, and llama.cpp 1.1.1 was installed at the start of M3 (decision D-2, [section 4.1b](#41b-reference-runtime-llamacpp-local)). |
 
-Consequences: decode will be **bandwidth-bound, not launch-bound** (about 400 dispatches per token cost under 1 ms). Shaders are compiled at runtime from `.copy` resources, never offline. Tests run through a wrapper script. Weights can stay mmapped and be bound to the GPU without copying.
+Consequences: decode will be **bandwidth-bound, not launch-bound** (about 400 dispatches per token cost under 1 ms). Shaders are compiled at runtime from `.copy` resources (this baseline had no offline compiler; D3 explains why the choice stays now that there is one). Tests run through a wrapper script on the Command Line Tools. Weights can stay mmapped and be bound to the GPU without copying.
+
+### 4.1a Toolchain update: Xcode and the Metal Toolchain `[local]`
+
+Xcode 27.2 and the Metal Toolchain were installed on 2026-12-09, during M2, and `xcode-select` now points at Xcode. The Command Line Tools were not removed, so one machine can run both: `DEVELOPER_DIR=/Library/Developer/CommandLineTools` selects the old toolchain for a single command, and `xcode-select -p` honors it (so `scripts/test.sh` follows the override). The default is switched with `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`. Everything below was run on this machine, with throwaway code in a scratch directory outside the repo.
+
+| Fact | Result |
+| --- | --- |
+| Active toolchain | `xcode-select -p` is `/Applications/Xcode.app/Contents/Developer`: Xcode 27.2 (27B52), Apple Swift 6.4.2 (`swiftlang-6.4.2.1.9`), macOS SDK 27.2. The license and first-launch checks pass. The Command Line Tools (Swift 6.4, `swiftlang-6.4.0.34.1`, SDK 27.0) are still installed. |
+| Metal Toolchain | A separate component. Before it was installed, `xcrun metal` failed and its message named the command to get it (`xcodebuild -downloadComponent MetalToolchain`). It is mounted from a cryptex at a path that contains its version and a random suffix (`/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.<suffix>/Metal.xctoolchain`), so scripts must call `xcrun metal` and never use a fixed path. `metal` is 32023.922 (`metalfe-32023.922.4`); `metallib`, `metal-ar`, `metal-objdump`, `metal-nt` and `metal-source` are beside it. |
+| Offline compile of our shaders | **Works.** The M0 shaders, joined as `MetalContext` joins them (`Common.metal` first), compile with `xcrun metal -std=metal3.2 -fmetal-math-mode=safe -Wall -Wextra -Werror` and link with `metallib`. The library loads, exports the same three functions as the runtime-compiled one, and `add_one` returns identical values from both. Without `-std` the SDK 27.2 compiler defaults to Metal 4.0 (`__METAL_VERSION__` is 400), so a lint must pin the language version that `MetalContext` sets at runtime (`.version3_2`). |
+| SwiftPM `.process` for `.metal` files | **Works under Xcode, fails on the Command Line Tools.** In a scratch package, `resources: [.process("Shaders")]` made `swift build` write `default.metallib` into the resource bundle (the bundle held only that file), and the library loaded. On the Command Line Tools the same package fails with `unable to spawn process 'metal'`. The failing command line shows SwiftPM's rule using `-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast` and no language flag, whereas parity work needs `.safe` math (7.8). |
+| Tests | `swift build --build-tests` and `swift test` need **no extra flag** under Xcode: XCTest and Swift Testing are in its platform folder. **All 86 tests pass on both toolchains**, and both build the library and the tests cleanly with warnings as errors. Xcode: Swift Testing 2403, no linker warnings. Command Line Tools: Swift Testing 2084, five linker warnings. `scripts/test.sh` needed no change. |
+| Metal validation | The layers load from `/System/Library/PrivateFrameworks/MetalTools.framework`, part of macOS: `DYLD_PRINT_LIBRARIES` showed no library from Xcode.app. `MTL_DEBUG_LAYER=1` prints "Metal API Validation Enabled" and `MTL_SHADER_VALIDATION=1` prints "Metal GPU Validation Enabled". A kernel that writes 16 floats past the end of a 64-byte buffer, which stays inside the same page and is invisible otherwise, is reported as `[GPUDebug] Invalid device store at offset 64, executing kernel function: "past_the_end"`, followed by the buffer length (64), the encoder and dispatch index, and the source line and column. An in-bounds kernel produced no message. **Two traps.** The message is redacted to `<private>` in the unified log unless `OS_ACTIVITY_DT_MODE=YES` is set, which prints it to the terminal in the clear. And `commandBuffer.status` is still `completed` with no error, so the violation cannot be seen through the API: a gate has to scan the output for `[GPUDebug]`. Setting `shaderValidation = .enabled` on the pipeline descriptor, without the environment variable, produced no message in the probe. |
+| Profiling | `xcrun xctrace record --template "Metal System Trace" --launch -- <command>` works from a terminal, and `xcrun xctrace export` writes any table as XML. A trace of `swiftinfer metal-info --quick` held 85 table schemas, among them `metal-gpu-intervals` (3,595 rows of GPU activity), `metal-gpu-counter-intervals`, `gpu-counter-value` and `gpu-shader-profiler-interval`. It worked although `DevToolsSecurity -status` reports "Developer mode is currently disabled". `xctrace list templates` also offers Time Profiler, CPU Counters, System Trace and Game Performance. |
+| Not verified | `[assumed]` GPU frame capture to a `.gputrace` file (`MTL_CAPTURE_ENABLED`, `MTLCaptureManager`); what the counter tables contain, beyond the fact that they exist; whether a Mac with only the Command Line Tools has the validation layers (they ship in the OS, but none was tried). |
+
+**What this changes.** Nothing the project requires: it still builds, runs and passes its tests on the Command Line Tools alone, and D15 keeps it that way. What changes is what the author can use while developing: no test-runner workaround, no linker warnings, an offline compile for linting shaders (7.8), a validation layer for out-of-bounds kernel accesses (layer 4b), and GPU timelines in the terminal (M9). D3, runtime compilation, stays.
+
+### 4.1b Reference runtime: llama.cpp `[local]`
+
+llama.cpp 1.1.1 (Homebrew; build 12977, commit `1579b02545274244eb159d204218d8dfab37baf0`, MIT) was installed on 2026-12-09, at the start of M3, which settles D-2. It is a development tool. Nothing in the build, the library or the CLI needs it, and the tests that call it skip with a visible message when it is absent.
+
+| Fact | Result |
+| --- | --- |
+| Binaries | `/opt/homebrew/bin` holds `llama-tokenize`, `llama-cli`, `llama-completion`, `llama-eval-callback`, `llama-perplexity`, `llama-server`, `llama-gguf`, `llama-bench` and about 30 more. M3 uses only `llama-tokenize`. `llama-eval-callback` (a candidate oracle for layer 5), `llama-cli` and `llama-server` (layer 10c) are present but have not been run yet. |
+| Tokenizer invocation | `llama-tokenize -m MODEL --stdin --no-escape --ids --log-disable --no-bos [--no-parse-special]` prints a list such as `[19556]`; one call takes about 0.13 s. `--stdin` passes every byte through, a NUL byte included (SmolLM2: `a`, NUL, `b` gives `[81, 190, 82]`). |
+| Source | The C++ source of that commit (`llama-vocab.cpp`, `unicode.cpp`, `src/unicode-data.cpp`) was **read as text** to get the tokenizer rules (7.3). Only the installed binaries were run. |
 
 ### 4.2 Real GGUF headers `[header]`
 
@@ -173,7 +200,7 @@ This is the plan's most important table. The course repeatedly warns that a conv
 | C11 | Activation precision | F32 | llama.cpp's CPU backend **quantizes activations to Q8_0** (`vec_dot_type = Q8_0`) for Q4_0/Q8_0 dot products `[source]` | We keep F32 activations. Parity with llama.cpp is rank- and tolerance-based, **not bit-exact**. |
 | C12 | RMSNorm | direct gamma | `x · rsqrt(mean(x²) + eps) · w`, eps from `attention.layer_norm_rms_epsilon` `[source]` | Same as [P010]. |
 | C13 | Attention scale and GQA | `1/√dh`; `kvHead = q / (Hq/Hkv)` | Same `[source]` | Same as [P018]. |
-| C14 | BOS handling and special tokens in chat | explicit policy | `add_bos_token` is false in both models; chat templates insert BOS as literal text `[header]` | Presets emit **segments**: special tokens as IDs looked up by name, message text as plain text tokenized with `parseSpecial: false`. User text such as `<\|im_end\|>` stays literal and cannot forge a turn boundary (7.3). |
+| C14 | BOS handling and special tokens in chat | explicit policy | `add_bos_token` is false in both models; chat templates insert BOS as literal text `[header]` | Presets emit **segments**: special tokens as IDs looked up by name, message text as plain text tokenized with `parseSpecial: false`. User text such as `<\|im_end\|>` stays literal and cannot forge a turn boundary (7.3). **Refined at M3:** `parseSpecial: false` keeps *control* tokens out of user text, but user-defined tokens are still matched, as in llama.cpp (OLMoE's runs of spaces and its `\|\|\|IP_ADDRESS\|\|\|` markers `[source]` `[local]`). So a preset inserts every control token by ID, and does not rely on the flag to keep user text from becoming a user-defined token. |
 | C15 | Alignment | n/a | Tensor offsets are relative to the data start; `general.alignment` defaults to 32 `[source]` | Validate every offset is a multiple of alignment. |
 
 ### 4.4 MoE ledger `[source]`
@@ -253,14 +280,17 @@ swiftinfer/
 │   ├── plans/initiative.md       # this file
 │   └── guide/                    # one short chapter per milestone, in English
 ├── scripts/
-│   ├── test.sh                   # swift test + CLT plugin-path workaround + import allow-list check
+│   ├── test.sh                   # swift test (CLT plugin path only on the Command Line Tools) + import allow-list check
+│   ├── check-shaders.sh          # M5, optional: offline shader lint (needs the Metal Toolchain; skips without it)
 │   ├── fetch-models.sh          # pinned URLs; size and sha256 verification; `headers` mode for the OLMoE files
+│   ├── gen-tokenizer-goldens.py # M3, dev-only: llama-tokenize's IDs for the golden texts, as JSON (the tests need no Python)
+│   ├── gen-unicode-class-fixture.py  # M3, dev-only: llama.cpp's letter and number table, from its unicode-data.cpp
 │   └── sdk-smoke/               # M11+: optional dev-only Python client check, not part of the product
 ├── Sources/
 │   ├── SwiftInfer/               # ONE library target; one folder per concept
 │   │   ├── GGUF/                 # MappedFile, ByteReader, GGUFFile, GGUFValue, TensorInfo, GGUFError, GGUFInspect
 │   │   ├── Formats/              # GGMLType, block layouts, CPU dequantization, F16/BF16
-│   │   ├── Tokenizer/            # BPETokenizer, ByteUnicodeMap, PreTokenizer, ChatPreset
+│   │   ├── Tokenizer/            # Tokenizer, Vocabulary, ByteUnicodeMap, PreTokenizer, SpecialTokenSplitter, BytePairEncoder, Detokenizer, TokenizerReport, TokenizerError; ChatPreset (M6)
 │   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights, LayerWeights
 │   │   ├── CPU/                  # CPUModel (the oracle), CPUKernels
 │   │   ├── KV/                   # KVLayout, CPUKVCache, MetalKVCache
@@ -338,7 +368,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | D1 | **One library target** with a folder per concept, plus one executable. Foundation and Metal only. No Accelerate, no MPS, no ArgumentParser. | No `public` boilerplate; readers see algorithms, not framework calls. Hand-rolled argument parsing is about 100 lines. | Many small modules (more access-control noise); MPS (hides the lesson). |
 | D2 | **Weights stay in their on-disk GGUF format.** `mmap` the file, bind it to `MTLBuffer` with `bytesNoCopy`, and read quant blocks directly in kernels. | Verified to work (4.1). Instant load; memory equals file size; the quantization formats stay visible. | Convert to F32/F16 at load (4× to 8× memory, slow start, hides formats). |
-| D3 | **Runtime shader compilation** from `.metal` resources declared with `.copy`. | The offline compiler is absent here (4.1); keeps `swift build` pure. | `.process` or a prebuilt `metallib`. |
+| D3 | **Runtime shader compilation** from `.metal` resources declared with `.copy`. **Kept after Xcode and the Metal Toolchain were installed** (4.1a). | It needs nothing beyond the Command Line Tools, where SwiftPM's `.process` rule fails with `unable to spawn process 'metal'`. Math mode and language version are runtime options in `MetalContext` (`.safe` and `.version3_2` for parity work), whereas the `.process` rule compiles with fast math. The shader text stays a plain string that a reader can print. | `.process` or a prebuilt `metallib`: both work under Xcode (verified) and both would end Command Line Tools-only builds. The offline compiler is used as a lint instead (7.8). |
 | D4 | **One command buffer per decoded token.** The CPU only reads the shared logits buffer afterwards. | Removes the course's per-call allocation and wait (G4). Unified memory makes the readback free. | Per-layer or per-kernel commits. |
 | D5 | **CPU oracle first.** Each feature lands on CPU, then Metal must match it. | The course's method; localizes bugs. | Writing Metal directly. |
 | D6 | **Prefill is the decode loop first.** Batched (GEMM) prefill is optional (M9). | Simple and correct; fills the KV cache as a side effect. Prompt speed equals decode speed. | Writing a quantized GEMM up front. |
@@ -346,10 +376,11 @@ flowchart TD
 | D8 | **MoE routing on the GPU with indirect expert indexing.** The router kernel writes ids and weights to a buffer; expert GEMVs read the id to find their slab. | No CPU sync per MoE layer (16 per token for OLMoE). The CPU-routed variant remains the oracle. | Commit, wait, read logits, then encode experts (simple but adds 16 syncs per token). |
 | D9 | **`ArchSpec`** is a small struct of flags (RoPE style, QK-norm kind, MoE gating and renormalization, tied head, biases) selected by `general.architecture`. Unknown architecture is a clear error that lists supported ones. | New architecture means one struct and one golden test, not new control flow. | Class hierarchy per architecture. |
 | D10 | **Layered evidence**: unit oracles, then per-layer captures, then external golden outputs. | One layer's pass is not another's (C11). | Only end-to-end text checks. |
-| D11 | **`scripts/test.sh`** wraps `swift test` (adds the CLT plugin path when needed) and enforces the import allow-list. | Verified necessary here (4.1). | Requiring Xcode. |
+| D11 | **`scripts/test.sh`** wraps `swift test` (adds the CLT plugin path only when the active toolchain is the Command Line Tools) and enforces the import allow-list. | Necessary on the Command Line Tools (4.1). Under Xcode it passes no flag and works unchanged (4.1a). | Requiring Xcode. |
 | D12 | **The server is hand-written HTTP/1.1 over BSD sockets**, reached through `import Foundation` `[assumed]`, with one thread per connection and blocking reads and writes. | Keeps the allow-list (Foundation and Metal only). The whole protocol fits in a few hundred lines a reader can follow. No dependencies. | SwiftNIO, Hummingbird or Vapor (dependencies that hide the protocol); `Network.framework` (a new import and a callback style that costs more to learn than it saves). |
 | D13 | **One engine, one request at a time.** All engine access goes through `EngineHost`, which holds one lock; other requests wait. The KV cache keeps the last request's tokens for prefix reuse. | Matches the single KV cache and batch size 1 (section 2). Concurrency lives in one small place. | Batching or per-request caches (not planned). |
 | D14 | **Unsupported means rejected.** A parameter that would change the output and that we cannot honor gets an HTTP 400 naming it. Parameters that cannot change the output (for example `user`, `store`, `metadata`) are accepted and ignored. Unknown fields are ignored. | Clients learn at once; no silent wrong answers; new SDK fields do not break us. | Ignoring everything (common in local servers) or rejecting unknown fields (breaks SDK upgrades). |
+| D15 | **Two supported toolchains.** Xcode with the Metal Toolchain is the development default. The Command Line Tools stay the supported minimum. Before each milestone commit the full suite runs on both: `scripts/test.sh` on the active toolchain, then `DEVELOPER_DIR=/Library/Developer/CommandLineTools scripts/test.sh --scratch-path <a directory outside the repo>`. A step that needs an Xcode-only tool (the shader lint, `xctrace`) is optional and **skips with a visible message** when `xcrun --find` cannot find the tool, as model-dependent tests do. | Both toolchains are installed here and both passed the full suite (4.1a), so the guarantee costs one extra command. The README promises that the Command Line Tools are enough, and a reader without Xcode must not find the project broken. | Xcode only (simpler, but it quietly ends the README's promise; see D-14). Command Line Tools only (forgoes validation, linting and profiling). |
 
 ---
 
@@ -380,16 +411,18 @@ flowchart TD
 - **Pre-tokenizer presets**, copied from llama.cpp `llama-vocab.cpp` `[source]`:
 
   ```text
-  olmo / gpt-2:  's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
-  smollm:        [ "\p{N}",  <the olmo / gpt-2 expression above> ]    // two stages, applied in order
+  olmo:          's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+  smollm:        [ "\p{N}",  <the olmo expression above> ]    // two stages, applied in order
   ```
 
-  Note that llama.cpp's list omits the textbook GPT-2 regex's trailing `|\s+`. Follow llama.cpp's list, not the textbook one, because gaps between matches are kept as their own pieces (next bullet).
+  Note that llama.cpp's list omits the textbook GPT-2 regex's trailing `|\s+`. Follow llama.cpp's list, not the textbook one, because gaps between matches are kept as their own pieces (next bullet). llama.cpp gives the same expression to `gpt-2` and several other names `[source]`. M3 accepts only `olmo` and `smollm`, the two the target files use: adding another is one case in `PreTokenizer`, but no file here could check it.
 
 - **How a regex *list* is applied** `[source]` (`unicode_regex_split`): start with one piece covering the whole text. For each regex in order, **re-split every existing piece**; matches become pieces, and text a regex does not match stays as its own piece. For `smollm`, digits are split out first and the second regex then runs over every piece, including the digit pieces.
-- **Implementation choice:** use `NSRegularExpression` (Foundation, so no third-party code) with the exact strings above, mind UTF-16 offsets, and keep a **hand-written scanner over `Unicode.Scalar.Properties`** as plan B. llama.cpp does **not** use ICU: it has its own collapsed Unicode category tables and special-cases whitespace such as NEL `[source]`. Rare codepoints may therefore split differently, so **differential testing on Unicode edge cases is a hard requirement**, not an option.
-- **Special tokens:** token types 3 (control) and 4 (user-defined) are matched literally in the input, longest first, behind a `parseSpecial` flag. Exactly which types llama.cpp treats as special is `[assumed]` and must be checked at M3. OLMoE has 3 control and 26 user-defined tokens; SmolLM2 has 17 control `[header]`.
-- **Decode:** token to bytes through the inverse map, then a streaming UTF-8 assembler that holds back incomplete sequences. Never assume each token is valid UTF-8 ([P047]'s hint).
+- **Implementation choice (settled at M3): a hand-written scanner over `Unicode.Scalar`**, about 70 lines, each branch quoting the part of the expression it implements. `NSRegularExpression`, the first choice here, was not built: ICU has its own idea of `\s` and `\p{L}`, it has no way to say "this piece ends here", which `smollm`'s second stage needs, and its offsets are UTF-16. Letters are the general categories L\*, numbers are N\*, and white space is the Unicode `White_Space` property (`Unicode.Scalar.Properties.isWhitespace`), which is exactly the 25 scalars llama.cpp hard-codes `[source]` `[local]`. llama.cpp does **not** use ICU: it has its own generated category table `[source]`, so **differential testing on Unicode edge cases was a hard requirement**, and M3 ran it on every scalar (Result of M3).
+- **Known limitation: Unicode versions.** The Swift standard library here carries Unicode 17.0, and llama.cpp's table at the pinned commit is Unicode 15.1 `[local]`. White space agrees on all 25 scalars, and letters and numbers agree on every scalar the table assigns. 9,039 scalars assigned later (8,946 letters, 93 numbers) are letters or numbers here and "other" there. A different class changes IDs only where it moves a cut that a merge cares about: of 198,858 texts per model that put those scalars in 22 contexts, **93 differ for SmolLM2 and none for OLMoE**. The 93 are one number after two spaces. For `"  "` followed by U+10D40 (Garay digit zero, Unicode 16.0), llama.cpp gives `[216, 216, 187, 234, 130, 218]` and this code gives `[256, 187, 234, 130, 218]`, because SmolLM2 cuts every number into a word of its own first and a number llama.cpp does not know is not cut. Both decode to the same text. Kept on purpose, with a test that fails on any other difference (guide chapter 03).
+- **Special tokens** `[source]` `[local]`: tokens of type unknown, control and user-defined are matched literally in the input, **longest text first**; normal, unused and byte tokens never are. The flag `parseSpecial: false` switches off **only control and unknown tokens: user-defined ones are still matched**. (This plan first assumed that the flag switches off everything. `llama-tokenize --no-parse-special` on eight spaces and on `|||IP_ADDRESS|||` showed otherwise, and the source agrees.) OLMoE has 3 control and 26 user-defined tokens (23 runs of 2 to 24 spaces, and three markers such as `|||IP_ADDRESS|||`); SmolLM2 has 17 control tokens `[header]`.
+- **Bytes with no token** `[local]`: SmolLM2's vocabulary has no token for 21 byte values (0x04, 0x06, 0x13, 0x14, 0x16, 0x1D, 0xC0, 0xC1, 0xF1, 0xF2, 0xF5 to 0xFF), so a text with U+0004 cannot be written in its tokens; OLMoE's lacks only the 13 that UTF-8 cannot contain. `MissingBytePolicy` is `.error` by default and `.skip` as llama.cpp does it: the byte is dropped, but it still separates its neighbours while merging.
+- **Decode:** token to bytes through the inverse map, then a streaming UTF-8 assembler that holds back incomplete sequences. Never assume each token is valid UTF-8 ([P047]'s hint). Three levels: `decodeBytes` is lossless, `decode` is strict (a typed error with the offset of the first bad byte), and `StreamingDecoder` emits U+FFFD for each maximal invalid subsequence and always equals `String(decoding:)` of all the bytes. What a token writes follows llama.cpp's `token_to_piece`: normal tokens through the inverse map, user-defined always, control and unknown only when `renderSpecial` is set.
 - **Chat presets** (hard-coded; no Jinja) turn a **list of messages** (`system`, `user`, `assistant`) into **segments**: special tokens by name, and plain text that is tokenized with `parseSpecial: false` (C14). The rules come from the models' own templates. The GGUF copy was read for the single-message prompts `[header]`; the multi-turn rules come from each model's `tokenizer_config.json` `[source]`. The GGUF copies are expected to be identical, and M6 compares them.
 
   | Model | Rule | Prompt for one user message `{msg}` |
@@ -446,6 +479,8 @@ protocol DecoderBackend {
 - **Encoding:** one compute encoder per token, serial dispatch type (each dispatch sees the previous one's results). After completion, check `status` and `error`.
 - **Capture mode:** a slow diagnostic mode runs each kernel in its own command buffer and copies named intermediates back, so the first divergence from the CPU oracle can be located ([P042]).
 - **Shader startup cost:** the full library's compile time is `[assumed]` small. M0 measured only the three probe kernels (R6); M5 measures the real set. Mitigations: lazy pipelines, per-feature libraries, `MTLBinaryArchive` (stretch).
+- **Shader lint (M5, optional):** `scripts/check-shaders.sh` compiles the same concatenated source that `MetalContext` builds, with `xcrun metal -std=metal3.2 -fmetal-math-mode=safe -Wall -Wextra -Werror`, and links it with `xcrun metallib`. This was done by hand on the M0 shaders (4.1a). It adds a warnings-as-errors check that the runtime path does not have; the runtime path stays the product path (D3). To keep one source of truth for the concatenation order, the script should get the text from `swiftinfer` (for example a `shader-source` subcommand) and not repeat the rule in shell. It skips with a message when `xcrun --find metal` fails.
+- **Validation gate (M5):** the kernel tests also run with `MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER=1 OS_ACTIVITY_DT_MODE=YES` (4.1a), through `scripts/test.sh` (the flag is named at M5), which fails if `[GPUDebug]` appears in the output, because a violation does not fail the command buffer. Every kernel family gets a deliberate out-of-bounds twin in the tests (the probe's `past_the_end` kernel is the model) to prove that the gate can fire; the real kernels must produce no message. This matters most for the quantized GEMVs, which index raw blocks with 64-bit offsets (R7).
 
 Kernel catalogue:
 
@@ -473,7 +508,9 @@ Kernel catalogue:
 ```text
 swiftinfer metal-info                                   # device, limits, bandwidth, dispatch cost
 swiftinfer inspect  <model.gguf>                        # metadata, tensors, warnings
-swiftinfer tokenize <model.gguf> "text" [--special]     # ids and pieces
+swiftinfer tokenize <model.gguf> "text" [--ids] [--no-parse-special] [--no-bos] [--skip-missing-bytes] [--stdin]
+                                                        # one line per token; --ids prints llama-tokenize's list format
+swiftinfer tokenize <model.gguf> --info                 # what the file's tokenizer contains
 swiftinfer generate <model.gguf> --prompt "..." [--max-tokens N] [--backend cpu|metal]
             [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe]
 swiftinfer chat     <model.gguf> [--preset smollm2|olmoe]
@@ -557,8 +594,10 @@ The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationS
 | 1b. Known answers | The three pinned files in Appendix A | Values from section 4.2 | Exact match, including `dataStart + lastEnd == fileSize` |
 | 1c. Large offsets | Synthetic **sparse** GGUF with a tensor above 4 GiB | Hand-computed | Correct read on the CPU (M1) and on the GPU (M5, once the weight store exists). Guards 32-bit offset bugs |
 | 2. Formats | Byte-exact fixtures per type (C3, C4, later C5); round trips against the stated bounds; fused against staged; real-file checks (SmolLM2 Q8_0 identity, OLMoE Q4_0 against Q8_0) | Hand-derived bytes; Double reference decoders and llama.cpp's quantizers re-written in the test target | Exact bytes; every element inside its bound; a real file re-quantizes to its own bytes |
-| 3. Tokenizer | ≥ 40 strings per model: ASCII, contractions, digits, leading/trailing/repeated spaces, newlines, tabs, emoji, CJK, accents, special tokens; plus random Unicode fuzz | **Golden IDs** from llama.cpp `llama-tokenize` (preferred) or Hugging Face `tokenizers`; round trip | IDs identical; `decode(encode(s)) == s` |
+| 3. Tokenizer | 147 strings per model as committed **golden vectors** (87 written by hand: ASCII and code, contractions, digits, leading, trailing and repeated spaces, newlines, tabs, accents, combining marks, CJK, emoji and sequences, special tokens; 60 seeded random), each with special tokens parsed and not; the course's toy vocabulary (P037) with its exact IDs; 600 random Unicode texts, special-token texts and 8 very long texts per model against the **live** oracle; an opt-in sweep of every Unicode scalar in five contexts; llama.cpp's letter and number table against Swift's for every scalar; properties (round trip, streaming equals whole decoding, merge loop equals a rescanning reference) | **`llama-tokenize`** (golden IDs, and live), the table in llama.cpp's `unicode-data.cpp`, a rescanning reference BPE | IDs identical; `decode(encode(s)) == s` byte for byte; a difference outside the recorded known limitation fails |
 | 4. Kernels | Each Metal kernel vs its CPU function on random and real-weight slices | CPU oracle | Calibrated per kernel (start at abs 4e-5 + rel 8e-5 as in [P035]); report cosine and max error ([P034]) |
+| 4b. Kernel validation | The layer 4 tests again under Metal API and shader validation, with a deliberate out-of-bounds twin per kernel family (7.8) | Metal validation, which reports through its output only (4.1a) | No `[GPUDebug]` line for the real kernels; the twins **must** produce one |
+| 4c. Shader lint | The shader source compiled offline with all warnings as errors | `xcrun metal` (optional; needs the Metal Toolchain) | Clean, or skipped with a visible message |
 | 5. Model, CPU vs Metal | Named captures for every layer | CPU oracle | Within calibrated tolerance; **first-divergence report** ([P042]) |
 | 6. KV cache | Cached logits vs full recompute at several positions; cache growth; overflow and rollback errors | Full-prefix recompute ([P040]) | Within 1e-4; counts exact |
 | 7. MoE | Hand-computed 2-expert and 4-expert cases; routing invariants (k distinct ids; weights sum to 1 when renormalized; lowest-index tie-break); CPU vs Metal ids and weights | Hand values; CPU oracle | Ids **exact**; weights within 1e-5 |
@@ -570,7 +609,9 @@ The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationS
 
 **Parity is rank- and tolerance-based, not bit-exact** (C11).
 
-**Test data policy.** No weights in git. Tests that need a real model read `SWIFTINFER_MODELS`; if a file is absent the test is **skipped with a visible message**, never silently passed. `scripts/fetch-models.sh` (`list`, `get`, `headers`) puts the files in `models/` or `$SWIFTINFER_MODELS`; header-only copies in `models/headers/` serve the M1 known answers only. `scripts/test.sh` repeats the skip count at the end. Golden JSON is small and committed. Golden files require a reference run: llama.cpp is not installed here (decision D-2 in section 13).
+**Toolchains.** The whole suite runs on both supported toolchains before each milestone commit (D15). A test that needs an Xcode-only tool, or a model file, skips with a visible message when it is absent.
+
+**Test data policy.** No weights in git. Tests that need a real model read `SWIFTINFER_MODELS`; if a file is absent the test is **skipped with a visible message**, never silently passed. `scripts/fetch-models.sh` (`list`, `get`, `headers`) puts the files in `models/` or `$SWIFTINFER_MODELS`; header-only copies in `models/headers/` serve the M1 known answers only. `scripts/test.sh` repeats the skip count at the end. Golden JSON is small and committed. Golden files require a reference run: llama.cpp 1.1.1 is installed here as a dev-only tool (decision D-2, section 4.1b). Tests that call it skip with a visible message when it is absent, and the committed golden JSON needs neither it nor Python.
 
 ---
 
@@ -624,6 +665,9 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **Exit:** all golden vectors for both models match exactly. Random-Unicode round trip passes. Any pre-tokenizer difference found against llama.cpp is either fixed or recorded as a known limitation with an example.
 - **Course:** [P037].
 - **Gate:** a golden mismatch blocks M4 (risk R1).
+- **Result (2026-12-09), every exit criterion met:** 207 tests in 24 suites pass (86 in 11 before M3); 121 tests in 13 suites are the tokenizer's and take about 13 seconds of test time in a debug build. All 147 golden texts per model (87 written by hand, 60 seeded random) give llama.cpp's IDs, with special tokens parsed and not, and every one round-trips byte for byte; the course's toy vocabulary (P037) reproduces its worked example state by state. Against the live `llama-tokenize` (build 12977), 600 random Unicode texts, 19 special-token texts in both parse modes and 8 texts of 20,000 to 225,000 characters per model agree. With `SWIFTINFER_EXHAUSTIVE=1`, each of the 1,112,064 Unicode scalars, alone and in four contexts (5,560,320 texts per model), gives llama.cpp's IDs for both models: 0 differences, in 142 s and 149 s on the final code. Comparing llama.cpp's own class table with Swift's for every scalar found the one pre-tokenizer difference, which is recorded as a known limitation with an example (7.3): Swift's Unicode data is 17.0 and the table is 15.1, 9,039 scalars differ, and of 198,858 probe texts per model 93 give other IDs for SmolLM2 and none for OLMoE. 63 bugs planted on purpose in the byte map, the pre-tokenizer, the merge table and loop, the special-token search, the encoder, the decoders and the vocabulary loader were each caught by a named test failure (1 to 56 failing tests, median 5; none needed a crash or a timeout, and none is caught only by a test that needs llama.cpp). The first run, of 61 bugs, left two alive (see Found while testing), and the tests that now kill them are new. The full suite also passes under both toolchains installed on the machine (Command Line Tools, Swift 6.4, and Xcode 27.2, Swift 6.4.2), with the library and the tests built with warnings as errors; the Command Line Tools build prints the five known linker warnings (4.1a). Guide: [`docs/guide/03-tokenizer.md`](../guide/03-tokenizer.md).
+- **Deviations:** (1) The plan's assumption `[assumed]` that `parseSpecial: false` switches the whole special-token step off was wrong: llama.cpp skips only control and unknown tokens and still matches user-defined ones, as its source and its binary both show. 7.3 and C14 say so now. (2) The pre-tokenizer is a hand-written scanner over scalars, not `NSRegularExpression` (7.3 gives the reasons). Its classes come from the standard library, which is why the known limitation exists. (3) New, from the files: SmolLM2's vocabulary has no token for 21 byte values and OLMoE's for 13, so `MissingBytePolicy` exists, with `.error` as the default and llama.cpp's `.skip` available. (4) Only the names `olmo` and `smollm` are accepted for `tokenizer.ggml.pre`; `gpt-2`, which the plan listed beside `olmo`, is refused, because no file here could check it. (5) The CLI is `tokenize FILE TEXT [--ids] [--no-parse-special] [--no-bos] [--skip-missing-bytes] [--stdin]` and `tokenize FILE --info`, not `[--special]` (7.10). (6) Deliberate differences from llama.cpp, listed in the guide: a duplicate token text and a malformed merge line are typed errors; a normal token with a character that is not a byte stand-in decodes to its UTF-8; spaces are not cleaned up after decoding; there is no lstrip or rstrip; among special tokens of equal length the lower ID goes first. (7) llama.cpp 1.1.1 was installed, which settles D-2 and closes R4 (4.1b).
+- **Found while testing:** the special-token assumption was found by reading llama.cpp's source and confirmed with `--no-parse-special`. The exhaustive sweep passed for all 5,560,320 texts per model while a real difference existed, because none of its five contexts had the right shape; the difference came out of the comparison of class tables and a probe of the 9,039 differing scalars in 22 contexts. `String.contains` compares Characters, so a filter for `<|endoftext|>` let a text through when a combining mark followed it, which broke a batched oracle call; the filter, and the oracle's precondition, now compare bytes. The first run of the planted bugs left two alive, U+0800 counted as two bytes and U+10000 as three, because no test held those scalars; two tests now cover the byte length of every scalar.
 
 ### M4 · Dense model on CPU: KV cache, sampling, `generate` (L)
 - **Build:** `ModelConfig`, `ArchSpec` (`llama`), weight binding, `CPUModel.step`, `CPUKVCache`, `Sampler`, `GenerationSession`, `generate --backend cpu`.
@@ -632,8 +676,8 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **Expectation:** single-digit tokens per second on CPU; it is an oracle.
 
 ### M5 · Metal dense backend (XL)
-- **Build:** `MetalContext`, `WeightStore`, `ScratchPlan`, the kernels in the 7.8 catalogue except MoE, `MetalModel`, `check`, capture mode, `--backend metal`.
-- **Exit:** every kernel passes parity. Per-layer captures match the CPU oracle for all 30 layers. Greedy tokens equal the CPU's for 64 steps. **One command buffer per token** is confirmed by a counter. Throughput is **measured** and reported against the section 10 ceiling.
+- **Build:** `MetalContext`, `WeightStore`, `ScratchPlan`, the kernels in the 7.8 catalogue except MoE, `MetalModel`, `check`, capture mode, `--backend metal`. With Xcode available (4.1a): the optional shader lint and the validation gate (7.8).
+- **Exit:** every kernel passes parity. Per-layer captures match the CPU oracle for all 30 layers. Greedy tokens equal the CPU's for 64 steps. **One command buffer per token** is confirmed by a counter. Throughput is **measured** and reported against the section 10 ceiling. The kernel tests pass under Metal validation with no `[GPUDebug]` output, and the deliberate out-of-bounds twin of each kernel family makes the gate fail (layer 4b).
 - **Course:** [P004], [P009], [P010], [P015], [P023], [P041], [P042].
 
 ### M6 · KV-cache hardening and ablation (M)
@@ -655,6 +699,7 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **(b) mandatory for M9:** **Q4_0 and Q6_K** kernels so the 3.66 GiB OLMoE file runs (C10).
 - **(c) optional:** F16 KV cache; fused RMSNorm+GEMV ([P012], [P043]); batched prefill via GEMM ([P005], [P039]); `MTLBinaryArchive` shader cache.
 - **(d) stretch:** Q4_K/Q5_K and `qwen2`/`qwen3moe` for T2 and T3.
+- **(e) optional, Xcode (4.1a):** cross-check the roofline with a Metal System Trace of `bench`, recorded and exported with `xctrace` (verified on `metal-info`: `metal-gpu-intervals` holds the GPU activity), and compare per-kernel GPU time with the command-buffer timestamps. GPU frame capture for bandwidth counters is `[assumed]`: not yet tried.
 
 ### M10 · Docs and capstone report (M)
 - **Build:** README, `docs/guide/` chapters tracing one token through the code (earlier milestones add their own chapters as they land), a `bench` report in the style of [P047] with explicit limitations.
@@ -700,11 +745,11 @@ These are **hypotheses to be falsified by measurement**, not promises. Reporting
 
 | ID | Risk | Impact | Mitigation / tripwire |
 | --- | --- | --- | --- |
-| R1 | **Tokenizer mismatch is silent.** Output is plausible but wrong. ICU categories and llama.cpp's tables may disagree on rare codepoints. | High | Golden IDs, Unicode fuzz, plan B scanner. **A golden mismatch blocks M4.** |
+| R1 | **Tokenizer mismatch is silent.** Output is plausible but wrong. ICU categories and llama.cpp's tables may disagree on rare codepoints. | High | Golden IDs, Unicode fuzz, a hand-written scanner. **A golden mismatch blocks M4.** At M3 every golden vector matched, and so did every Unicode scalar in five contexts. The one known difference is the Unicode version of the class table (7.3). |
 | R2 | **Convention bugs** (C1 to C10): Q4_0 nibble order, RoPE pairing, dimension order, QK-norm width, renormalization. | High | One named test per ledger row; per-layer captures; fixtures derived from source. |
 | R3 | **Parity expectations too strict.** llama.cpp quantizes activations (C11) and sums in a different order. | Medium | Rank- and tolerance-based criteria, calibrated at M4 and M5. Never promise bit-exact. |
-| R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | Decide D-2 before M3. Fallback: the user supplies golden files; otherwise milestones M3, M4, M7 lose their external check and state it plainly. |
-| R5 | **Test infrastructure on CLT-only.** XCTest is absent; Swift Testing needs a flag. | Low | `scripts/test.sh` (verified workaround). Installing Xcode later changes nothing. |
+| R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | **Closed at M3:** D-2 was decided yes and llama.cpp 1.1.1 is installed (4.1b). `llama-tokenize` served M3; `llama-eval-callback` and `llama-cli` are installed too, for M4 and M7, but have not been tried yet `[assumed]`. If the tool is absent the tests skip, and the committed goldens still run. |
+| R5 | **Test infrastructure differs between toolchains.** On the Command Line Tools XCTest is absent and Swift Testing needs a compiler flag; under Xcode neither applies. The toolchains also differ in compiler (6.4 against 6.4.2), SDK and Swift Testing version. | Low | `scripts/test.sh` handles both (4.1a). The earlier assumption that installing Xcode later would change nothing was checked on 2026-12-09: the same 86 tests pass on both, and the script needed no change. D15 runs both before each milestone commit, which also catches Xcode-only tooling creeping into the build. |
 | R6 | **Runtime shader compile time** at startup. | Low–Medium | Measured at M0 for three trivial kernels: 443 ms for the first compile in a fresh process, 43 ms for unseen source text, 1 ms when cached. Re-measure at M5 with the real kernel set; lazy pipelines; `MTLBinaryArchive` if needed. |
 | R7 | **32-bit offsets** in kernels break above 4 GiB. | High | Verified that the GPU can address above 4 GiB `[local]`. Use `ulong` for byte offsets; sparse-file test (layer 1c). |
 | R8 | **Page-in cost.** The first token of a cold 7 GB file is slow. | Low | Document; `--warmup` pre-touches pages. |
@@ -734,6 +779,7 @@ These keep the code educational:
 - **Every convention gets a name** (C1 to C15) used in comments and test names, so a failing test points at the ledger row.
 - **Measure before optimizing**: each optimization records a prediction, a measurement and a verdict in `docs/guide/`.
 - **Imports allow-list** (`Foundation`, `Metal`, and `Testing` in tests), enforced by `scripts/test.sh`.
+- **Toolchains:** call Metal and profiling tools through `xcrun` and never by path (the Metal Toolchain is mounted at a path that changes, 4.1a); a step that needs an Xcode-only tool skips with a visible message (D15).
 - **Honest labels** ([P047]): a CPU run is never called a Metal run; modeled numbers are never called measurements.
 - **Server code never logs request or response bodies** unless `--log-bodies` is given, and it binds to loopback unless told otherwise.
 - **Wire types are tested against the spec's required lists**, with nulls written explicitly (layer 10).
@@ -747,7 +793,7 @@ None of these block starting M0. Each has a default; flip any of them and the pl
 | # | Decision | Default | Cost of changing later |
 | --- | --- | --- | --- |
 | D-1 | Minimum macOS | **15** (matches the course; `bfloat` needs 14) | Low |
-| D-2 | **Reference oracle:** install llama.cpp as a **dev-only** tool for golden outputs. The Homebrew formula `llama.cpp` exists (stable 1.1.1, MIT, not installed here) `[local]`. Which binaries it ships (`llama-tokenize`, `llama-cli`, `llama-eval-callback`) is `[assumed]`; check right after installing. | **Yes.** It is not a build or runtime dependency. | Without it, M3, M4 and M7 lose their external check (R4). |
+| D-2 | **Reference oracle:** install llama.cpp as a **dev-only** tool for golden outputs. The Homebrew formula `llama.cpp` (stable 1.1.1, MIT) was installed at the start of M3, and it ships `llama-tokenize`, `llama-cli`, `llama-eval-callback`, `llama-server` and more `[local]` (4.1b). | **Yes, done at M3.** It is not a build or runtime dependency. | Without it, M3, M4 and M7 lose their external check (R4). |
 | D-3 | v1 quantization scope | **F32, F16, BF16, Q8_0**; Q4_0 and Q6_K at M9 | Low; M9 is additive |
 | D-4 | Chat templates | **Hard-coded presets**, no Jinja | Low |
 | D-5 | Code organization | **One library target** | Medium (splitting later needs `public` annotations) |
@@ -759,6 +805,7 @@ None of these block starting M0. Each has a default; flip any of them and the pl
 | D-11 | A request `model` that differs from the served id | **Serve anyway**; the response reports the real id. Alternative: 404 `model_not_found`. | Low |
 | D-12 | Stateful Responses (`previous_response_id`, `GET /v1/responses/{id}`) | **Optional stretch** in M12; stateless first | Low |
 | D-13 | The SDK smoke test needs Python and `pip install openai` in a throwaway venv | **Optional and dev-only** (`scripts/sdk-smoke/`); never a build dependency | None |
+| D-14 | **Require Xcode and the Metal Toolchain?** | **No.** Both toolchains are supported (D15) and Xcode-only tools are optional. | Low. Saying yes would allow `.process` shaders and drop the Command Line Tools runs and the plugin-path logic, and it would end the README's promise that the Command Line Tools are enough. D3, D11, D15 and R5 would change. |
 
 ---
 
@@ -770,6 +817,7 @@ None of these block starting M0. Each has a default; flip any of them and the pl
 
 - ggml GGUF spec: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
 - llama.cpp, `src/llama-model.cpp` (`llama_model_rope_type`), `src/llama-graph.cpp` (`build_moe_ffn`), `src/models/{olmoe,qwen3moe,qwen2moe,llama}.cpp`, `src/llama-vocab.cpp` (pre-tokenizer regexes), `src/unicode.cpp` (`unicode_regex_split`), `ggml/src/ggml-common.h` (block structs), `ggml/src/ggml-quants.c` (`dequantize_row_*`), `ggml/src/ggml-cpu/ggml-cpu.c` (`vec_dot_type`), `gguf-py/gguf/constants.py` (key and tensor names): <https://github.com/ggml-org/llama.cpp>
+- For M3 the tokenizer files were read again at the commit that built the installed binaries, `1579b02545274244eb159d204218d8dfab37baf0` (section 4.1b): `src/llama-vocab.cpp` (the regex lists, `tokenizer_pre` names, the BPE session, special-token handling, `token_to_piece`), `src/unicode.cpp` and the generated `src/unicode-data.cpp` (the class table, whose SHA-256 is recorded in `Tests/SwiftInferTests/Fixtures/llama-unicode-classes.json`). They were read as text only.
 
 **OpenAI API, HTTP and template sources read on 2026-12-09** (extension; section 4.5):
 
@@ -849,6 +897,17 @@ Download URLs follow `https://huggingface.co/<repo>/resolve/<revision>/<file>`; 
 | `token_embd.weight` | dims `[576, 49152]`, Q8_0, offset 0 | dims `[2048, 50304]`, Q8_0, offset 0 | dims `[2048, 50304]`, Q4_0, offset 0 |
 | Selected tensor | `blk.0.attn_k.weight` dims `[576, 192]` | `blk.0.ffn_gate_exps.weight` dims `[2048, 1024, 64]`, offset 252,076,032 | `output.weight` dims `[2048, 50304]`, Q6_K |
 | `output.weight` | **absent** | present, Q8_0 | present, **Q6_K** |
+
+**Known answers for M3 tests** `[local]`: read from the metadata of the two Q8_0 files and checked against `llama-tokenize`, build 12977 (section 4.1b). The OLMoE Q4_0 file was not tokenized.
+
+| | SmolLM2 Q8_0 | OLMoE Q8_0 |
+| --- | --- | --- |
+| `tokenizer.ggml.model`, `tokenizer.ggml.pre` | `gpt2`, `smollm` | `gpt2`, `olmo` |
+| Tokens, distinct merge pairs | 49,152, 48,900 | 50,304, 50,009 |
+| Token types | normal 49,135; control 17 (IDs 0 to 16) | normal 50,252; control 3; user-defined 26; unused 23 |
+| BOS, EOS (add BOS, add EOS) | 1 `<\|im_start\|>`, 2 `<\|im_end\|>` (no, no) | 50279 `<\|endoftext\|>` for both (no, no) |
+| Bytes with no token | 21: 0x04 0x06 0x13 0x14 0x16 0x1D 0xC0 0xC1 0xF1 0xF2 0xF5 to 0xFF | 13: 0xC0 0xC1 0xF5 to 0xFF |
+| `Hello`, `Ġworld` (` world`) | 19556, 905 | 12092, 1533 |
 
 ## Appendix B: tensor name map (supported architectures) `[header]`
 
@@ -1050,3 +1109,5 @@ data: {"type":"response.completed","sequence_number":9,"response":<response, com
 | 2 | 2026-12-09 | Added the OpenAI-compatible server (M11, M12; sections 2, 4.5, 7.11, D12 to D14, layer 10 in section 8, R15 to R19, D-9 to D-13, Appendix C) after the question whether Chat Completions and Responses endpoints were planned (they were not). Moved the `chat` REPL and multi-turn presets from M10 to M6, where prefix reuse already needed them. Changed C14 so that user text never parses as special tokens. The M8 cut line and the five acceptance items are unchanged. |
 | 3 | 2026-12-09 | M1 results. Moved `GGMLType` from M2 to M1 (byte counts need it). Split layer 1c: CPU at M1, GPU at M5. Recorded two header facts the plan lacked: OLMoE has no `rope.dimension_count`, and the Q4_0 file has 38 keys with its directory ending at byte 1,782,235. Added `fetch-models.sh headers` and the pinned prefix hashes (Appendix A). The M8 cut line and the five acceptance items are unchanged. |
 | 4 | 2026-12-09 | M2 results. Replaced the Q8_0 exit bound "half a quantization step" by the honest `d/2 + 127·|d − d16|`, with a block that exceeds half a step. Recorded the P034 argmax erratum. Confirmed the Q4_0 layout (C4) and the Q8_0 format (C3) on real data. `inspect` warns about formats without a decoder. Section 7.2 and verification layer 2 now describe what was built. The M8 cut line and the five acceptance items are unchanged. |
+| 5 | 2026-12-09 | Xcode 27.2 and the Metal Toolchain were installed during M2. New section 4.1a records what was verified: both toolchains pass the full suite; the offline compiler builds our shaders; SwiftPM's `.process` works under Xcode and fails on the Command Line Tools; Metal shader validation catches an out-of-bounds write but reports it only through its output; `xctrace` records and exports a Metal System Trace from a terminal. Decisions: D3 kept, D11 reworded, **D15 added** (two supported toolchains), **D-14 added** (Xcode is not required). R5 corrected. M5 gains a shader lint and a validation gate (layers 4b and 4c), M9 an optional trace cross-check. The M8 cut line and the five acceptance items are unchanged. |
+| 6 | 2026-12-09 | M3 results. llama.cpp 1.1.1 was installed, which settles D-2 and closes R4 (new section 4.1b). The special-token rule was verified against its source and its binary: `parseSpecial: false` still matches user-defined tokens, which **refines C14** (a preset inserts control tokens by ID). The pre-tokenizer is a hand-written scanner over scalars, not `NSRegularExpression` (7.3), and only `olmo` and `smollm` are accepted. New facts: SmolLM2 has no token for 21 byte values (`MissingBytePolicy`), and Swift's Unicode data (17.0) differs from llama.cpp's table (15.1) on 9,039 scalars, recorded as a known limitation with an example. Sections 4.1, 6.1, 7.3, 7.10, 8, R1, R4, D-2, the references and Appendix A describe what was built. The M8 cut line and the five acceptance items are unchanged. |
