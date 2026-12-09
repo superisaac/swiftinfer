@@ -20,7 +20,7 @@
 
 ## Progress tracker
 
-- [ ] **M0** Skeleton and toolchain
+- [x] **M0** Skeleton and toolchain
 - [ ] **M1** GGUF reader and `inspect`
 - [ ] **M2** Tensor formats and CPU dequantization
 - [ ] **M3** Tokenizer
@@ -120,8 +120,8 @@ These results came from throwaway probes kept **outside the repo** (a Metal feas
 | Unit tests | **XCTest is not installed.** Swift Testing fails by default with `plugin for module 'TestingMacros' not found`; `--build-system native` fails with `no such module 'Testing'`. It **passes** with `swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`. A wrapper script is therefore mandatory (M0). |
 | GPU limits | Unified memory. `maxBufferLength` 19,169 MiB. `recommendedMaxWorkingSetSize` 25,559 MiB. Threadgroup memory 32,768 B. SIMD width 32. Max 1,024 threads per threadgroup. Page size 16 KiB. |
 | Zero-copy weights | A **5 GiB + 12,345 B** read-only private `mmap`, wrapped with `makeBuffer(bytesNoCopy:)` (length rounded up to a page), was accepted. A GPU read through `setBuffer(offset:)` at byte **4,831,838,240** (above 4 GiB) returned the right value. |
-| Memory bandwidth | 1 GiB streaming read: **best 363 GB/s, mean 357 GB/s** (spec: 400 GB/s). |
-| Dispatch overhead | 1,000 dependent dispatches in one encoder: **1.1 µs GPU, 1.9 µs wall** each. |
+| Memory bandwidth | 1 GiB streaming read: **best 363 GB/s, mean 357 GB/s** (spec: 400 GB/s). M0's `metal-info` later measured a best of 349 to 358 GB/s over six runs. |
+| Dispatch overhead | 1,000 dependent dispatches in one encoder: **1.1 µs GPU, 1.9 µs wall** each. M0's `metal-info` later measured 1.1 to 2.3 µs GPU and 1.3 to 2.5 µs wall over seven runs, so read this as "a couple of microseconds". |
 | Not installed | llama.cpp, ollama. No `.gguf` files on disk. |
 
 Consequences: decode will be **bandwidth-bound, not launch-bound** (about 400 dispatches per token cost under 1 ms). Shaders are compiled at runtime from `.copy` resources, never offline. Tests run through a wrapper script. Weights can stay mmapped and be bound to the GPU without copying.
@@ -263,7 +263,8 @@ swiftinfer/
 │   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights, LayerWeights
 │   │   ├── CPU/                  # CPUModel (the oracle), CPUKernels
 │   │   ├── KV/                   # KVLayout, CPUKVCache, MetalKVCache
-│   │   ├── Metal/                # MetalContext, WeightStore, ScratchPlan, MetalModel, *.metal
+│   │   ├── Metal/                # MetalContext, MetalProbe, BufferViews, WeightStore, ScratchPlan, MetalModel (Swift only)
+│   │   ├── Shaders/              # *.metal as plain-text resources, compiled at runtime
 │   │   ├── Sampling/             # Sampler, SeededGenerator
 │   │   ├── Session/              # DecoderBackend, GenerationSession, Captures, Report
 │   │   └── Server/               # M11+: sockets, HTTP/1.1, SSE, OpenAI wire types, router, EngineHost
@@ -274,8 +275,8 @@ swiftinfer/
 The library and executable targets must **not** differ only by letter case (`SwiftInfer` vs `swiftinfer`): the default macOS filesystem is case-insensitive and the two `Sources/` folders would collide. The executable target is `SwiftInferCLI` with product name `swiftinfer`, the same pattern the course uses (`inference-school`).
 
 ```swift
-// Package.swift (sketch). The target/resource shape was verified in a scratch package;
-// the explicit product name follows the course's own pattern and is checked at M0.
+// Package.swift as built in M0. The target/resource shape was first verified in a scratch package; the
+// explicit product name follows the course's own pattern, and M0 confirmed that it builds and runs.
 // swift-tools-version: 6.2
 import PackageDescription
 
@@ -284,7 +285,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [.executable(name: "swiftinfer", targets: ["SwiftInferCLI"])],
     targets: [
-        .target(name: "SwiftInfer", resources: [.copy("Metal")]),   // .copy: SwiftPM never invokes the offline Metal compiler
+        .target(name: "SwiftInfer", resources: [.copy("Shaders")]),   // .copy: SwiftPM never invokes the offline Metal compiler; the folder holds only .metal files
         .executableTarget(name: "SwiftInferCLI", dependencies: ["SwiftInfer"]),
         .testTarget(name: "SwiftInferTests", dependencies: ["SwiftInfer"]),
     ]
@@ -439,7 +440,7 @@ protocol DecoderBackend {
 - **`ScratchPlan`:** every activation buffer is allocated once at startup from a static plan ([P041]): `x`, `xn`, `q`, `k`, `v`, `attn`, `ffnGate`, `ffnUp`, `logits`, plus for MoE `routerLogits`, `ids`, `weights`, `expertHidden[k]`, `expertOut[k]`.
 - **Encoding:** one compute encoder per token, serial dispatch type (each dispatch sees the previous one's results). After completion, check `status` and `error`.
 - **Capture mode:** a slow diagnostic mode runs each kernel in its own command buffer and copies named intermediates back, so the first divergence from the CPU oracle can be located ([P042]).
-- **Shader startup cost:** compile time of the full library is `[assumed]` small; measure at M0 and M5. Mitigations: lazy pipelines, per-feature libraries, `MTLBinaryArchive` (stretch).
+- **Shader startup cost:** the full library's compile time is `[assumed]` small. M0 measured only the three probe kernels (R6); M5 measures the real set. Mitigations: lazy pipelines, per-feature libraries, `MTLBinaryArchive` (stretch).
 
 Kernel catalogue:
 
@@ -593,6 +594,9 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **Build:** `Package.swift` (6.2, macOS 15, no dependencies); targets as in 6.1; `.gitignore`; `scripts/test.sh`; `swiftinfer metal-info`, which productizes the throwaway probe (device limits, runtime compile, bandwidth, dispatch cost).
 - **Exit:** `swift build` is clean. `scripts/test.sh` is green with one GPU test. `metal-info` reports figures consistent with 4.1 (bandwidth ≥ 300 GB/s, dispatch cost under 5 µs). The import allow-list check fails on a deliberate `import Accelerate`.
 - **Course:** [P000], [P001], [P006].
+- **Result (2026-12-09), every exit criterion met:** `swift build` succeeds, with only the three known Command Line Tools linker warnings (4.1). `scripts/test.sh` runs the checker's self-test, the import check and 8 GPU tests, all green. `metal-info` (release build, seven invocations, one of them `--quick`): device limits identical to 4.1; bandwidth best 349 to 358 GB/s over the six 1 GiB runs (344 for the 128 MiB `--quick` run); dispatch cost 1.1 to 2.3 µs GPU and 1.3 to 2.5 µs wall; shader compile 443 ms for the first process, 43 ms for unseen text, 1 ms cached. A deliberate `import Accelerate` in `Sources/SwiftInfer` makes the checker exit with status 1. Guide: [`docs/guide/00-skeleton-and-toolchain.md`](../guide/00-skeleton-and-toolchain.md).
+- **Deviation:** shaders live in `Sources/SwiftInfer/Shaders/`, not in `Metal/`. The course keeps `.metal` files alone in the copied folder, whereas the layout sketched here mixed Swift and `.metal` files in one `.copy` directory, which nothing had tested.
+- **A test caught a weak test:** the first bandwidth fill XORed to zero over the whole buffer, which would have let a kernel that read nothing pass. The fill now returns its XOR and guarantees it is non-zero.
 
 ### M1 · GGUF reader and `inspect` (M)
 - **Build:** `MappedFile`, `ByteReader`, `GGUFFile`, validation (7.1), the test-support GGUF **writer**, `inspect`.
@@ -664,7 +668,7 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 
 ## 10. Performance model
 
-Decode throughput is bounded by `achievable bandwidth ÷ bytes read per token`. The measured bandwidth is **360 GB/s** `[local]`. Bytes per token are computed from the real tensor sizes in the headers `[header]`.
+Decode throughput is bounded by `achievable bandwidth ÷ bytes read per token`. The measured bandwidth is **about 350 to 360 GB/s** `[local]` (the first probe saw 363, M0's `metal-info` 349 to 358). The ceilings below use 360 and shrink by about 3% at 350. Bytes per token are computed from the real tensor sizes in the headers `[header]`.
 
 | Model | Bytes read per token | Bandwidth ceiling | Dispatch-overhead floor | v1 hypothesis |
 | --- | --- | --- | --- | --- |
@@ -691,7 +695,7 @@ These are **hypotheses to be falsified by measurement**, not promises. Reporting
 | R3 | **Parity expectations too strict.** llama.cpp quantizes activations (C11) and sums in a different order. | Medium | Rank- and tolerance-based criteria, calibrated at M4 and M5. Never promise bit-exact. |
 | R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | Decide D-2 before M3. Fallback: the user supplies golden files; otherwise milestones M3, M4, M7 lose their external check and state it plainly. |
 | R5 | **Test infrastructure on CLT-only.** XCTest is absent; Swift Testing needs a flag. | Low | `scripts/test.sh` (verified workaround). Installing Xcode later changes nothing. |
-| R6 | **Runtime shader compile time** at startup. | Low–Medium | Measure at M0 and M5; lazy pipelines; `MTLBinaryArchive` if needed. |
+| R6 | **Runtime shader compile time** at startup. | Low–Medium | Measured at M0 for three trivial kernels: 443 ms for the first compile in a fresh process, 43 ms for unseen source text, 1 ms when cached. Re-measure at M5 with the real kernel set; lazy pipelines; `MTLBinaryArchive` if needed. |
 | R7 | **32-bit offsets** in kernels break above 4 GiB. | High | Verified that the GPU can address above 4 GiB `[local]`. Use `ulong` for byte offsets; sparse-file test (layer 1c). |
 | R8 | **Page-in cost.** The first token of a cold 7 GB file is slow. | Low | Document; `--warmup` pre-touches pages. |
 | R9 | **Swift 6 strict-concurrency friction** with Metal and Foundation types. | Low | Single-threaded engine, no global mutable state. The server (M11) adds threads, but the engine is reachable only through `EngineHost`'s lock. Fallback: language mode 5 per target. Tripwire: more than a day lost to concurrency diagnostics. |

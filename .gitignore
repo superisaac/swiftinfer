@@ -1,0 +1,9 @@
+# SwiftPM and editors
+.build/
+.swiftpm/
+*.xcodeproj
+.DS_Store
+
+# Model weights are never committed (plan section 5); scripts/fetch-models.sh downloads them here.
+models/
+*.gguf
