@@ -21,7 +21,7 @@
 ## Progress tracker
 
 - [x] **M0** Skeleton and toolchain
-- [ ] **M1** GGUF reader and `inspect`
+- [x] **M1** GGUF reader and `inspect`
 - [ ] **M2** Tensor formats and CPU dequantization
 - [ ] **M3** Tokenizer
 - [ ] **M4** Dense model on CPU: KV cache, sampling, `generate`
@@ -138,6 +138,7 @@ Only the first 6 to 12 MB of each file was fetched (HTTP range request) and pars
 | FFN width | 1536 (dense) | 1024 **per expert** (`feed_forward_length`) | same |
 | Experts / used per token | none | 64 / 8 | same |
 | `rope.freq_base` / trained ctx | 100000 / 8192 | 10000 / 4096 | same |
+| `rope.dimension_count` | 64 | **absent** (M4: fall back to the head dimension, 128 `[assumed]`) | same |
 | RMS epsilon | 1e-5 | 1e-5 | same |
 | Vocabulary | 49,152 | 50,304 | same |
 | Tokenizer model / pre | `gpt2` / `smollm` | `gpt2` / `olmo` | same |
@@ -147,11 +148,11 @@ Only the first 6 to 12 MB of each file was fetched (HTTP range request) and pars
 | LM head | **absent: tied** to `token_embd` | separate `output.weight` | separate, **Q6_K** |
 | Router `ffn_gate_inp` | n/a | **F32** `[2048, 64]` | F32 |
 | Tensor types | F32 61, Q8_0 211 | F32 81, Q8_0 114 | F32 81, **Q4_0 113, Q6_K 1** |
-| Tensors / metadata keys | 272 / 37 | 195 / 38 | 195 / n/a |
-| Data section starts at byte | 1,785,952 | 1,782,240 | 1,782,240 (derived) |
+| Tensors / metadata keys | 272 / 37 | 195 / 38 | 195 / 38 |
+| Data section starts at byte | 1,785,952 | 1,782,240 | 1,782,240 |
 | File size (bytes) | 144,811,360 | 7,359,943,136 | 3,928,037,856 |
 
-**Layout invariant that held exactly for all three files:** `dataStart + max(tensorOffset + tensorBytes) == fileSize`. The parser will assert this on real files in M1.
+**Layout invariant that held exactly for all three files:** `dataStart + max(tensorOffset + tensorBytes) == fileSize`. M1 asserts it on all three files (`GGUFKnownAnswerTests`).
 
 ### 4.3 Convention ledger: where GGUF differs from the course
 
@@ -253,11 +254,11 @@ swiftinfer/
 │   └── guide/                    # one short chapter per milestone, in English
 ├── scripts/
 │   ├── test.sh                   # swift test + CLT plugin-path workaround + import allow-list check
-│   ├── fetch-models.sh          # pinned URLs + sha256 verification
+│   ├── fetch-models.sh          # pinned URLs; size and sha256 verification; `headers` mode for the OLMoE files
 │   └── sdk-smoke/               # M11+: optional dev-only Python client check, not part of the product
 ├── Sources/
 │   ├── SwiftInfer/               # ONE library target; one folder per concept
-│   │   ├── GGUF/                 # MappedFile, ByteReader, GGUFFile, GGUFValue, TensorInfo
+│   │   ├── GGUF/                 # MappedFile, ByteReader, GGUFFile, GGUFValue, TensorInfo, GGUFError, GGUFInspect
 │   │   ├── Formats/              # GGMLType, block layouts, CPU dequantization, F16/BF16
 │   │   ├── Tokenizer/            # BPETokenizer, ByteUnicodeMap, PreTokenizer, ChatPreset
 │   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights, LayerWeights
@@ -267,6 +268,7 @@ swiftinfer/
 │   │   ├── Shaders/              # *.metal as plain-text resources, compiled at runtime
 │   │   ├── Sampling/             # Sampler, SeededGenerator
 │   │   ├── Session/              # DecoderBackend, GenerationSession, Captures, Report
+│   │   ├── Support/              # small text helpers shared by the reports (number formatting)
 │   │   └── Server/               # M11+: sockets, HTTP/1.1, SSE, OpenAI wire types, router, EngineHost
 │   └── SwiftInferCLI/            # executable target; product name `swiftinfer`
 └── Tests/SwiftInferTests/        # Swift Testing; Fixtures/ holds small golden JSON
@@ -355,15 +357,15 @@ flowchart TD
 
 ### 7.1 GGUF reader (`GGUF/`) · course: [P036], [P002]
 
-- `MappedFile`: read-only `mmap`; the **only** place with `unsafe` pointers. Keeps the mapping alive for any buffer bound to it.
-- `ByteReader`: bounds-checked little-endian cursor. No unaligned typed loads.
+- `MappedFile`: read-only `mmap`; with `Metal/BufferViews.swift`, one of the two places with `unsafe` pointers. Keeps the mapping alive for any buffer bound to it.
+- `ByteReader`: bounds-checked little-endian cursor. Fields are packed with no alignment, so loads use `loadUnaligned`.
 - `GGUFFile`: header (magic `GGUF`, version 3), typed metadata (`GGUFValue`: scalars, string, array), and a tensor directory (`name`, `dims` as stored, `GGMLType`, **absolute** offset, `byteCount`).
-- Validation follows [P036]'s trust order and runs before any offset is used: magic and version; sane counts and string lengths; alignment is a multiple of 8; checked arithmetic for `byteCount`; every range inside the file; no overlap; no duplicate names; offsets multiples of alignment. Big-endian files are rejected with a clear message (the format cannot signal endianness, so use the byte-swapped version field as a heuristic).
-- `swiftinfer inspect <file>` prints architecture, hyperparameters, tokenizer summary, a tensor table (name, type, dims, bytes), the type histogram, and warnings (tied head, mixed quantization).
+- Validation follows [P036]'s trust order and runs before any offset is used: magic and version; sane counts and string lengths; alignment is a multiple of 8; checked arithmetic for `byteCount`; every range inside the file; no overlap; no duplicate names; offsets multiples of alignment. Big-endian files are rejected with a clear message (the format cannot signal endianness, so use the byte-swapped version field as a heuristic). Two guards are this reader's own and not format rules: arrays nest at most 4 deep and hold at most 2^24 elements (each element becomes a 24-byte Swift value), and keys may be any valid UTF-8 although the spec asks for ASCII.
+- `swiftinfer inspect <file> [--tensors] [--metadata]` prints the layout, parse time, architecture and hyperparameters, a tokenizer summary, the type histogram, a tensor table (grouped by block number by default, every tensor with `--tensors`), every metadata key with `--metadata`, and warnings (tied head, mixed quantization, bytes after the last tensor). Strings from the file are printed through an escaper, so a hostile file cannot inject terminal control sequences.
 
 ### 7.2 Tensor formats (`Formats/`) · course: [P029] to [P034]
 
-- `GGMLType`: block size and bytes per block; `rowByteCount(cols)`. Rejects `cols` not divisible by the block size.
+- `GGMLType` (exists since M1; M2 adds what follows): block size and bytes per block; `rowByteCount(columns:)`, which is nil when `columns` is not a whole number of blocks.
 - F16 via Swift `Float16`; BF16 as the high 16 bits of an F32.
 - CPU `dequantize(row:)` and `dot(row, x)` for F32, F16, BF16, **Q8_0**, **Q4_0** (Q6_K and Q4_K at M9).
 - **Byte-exact fixtures** per type, in the style of [P031]'s `[0x98, 0x0F, 0x71, 0x03]`, hand-derived from the C3 and C4 formulas. A Double-precision reference measures error with [P034]'s metrics (cosine, max error, RMSE, argmax agreement).
@@ -548,9 +550,9 @@ The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationS
 
 | Layer | What | Oracle | Pass rule |
 | --- | --- | --- | --- |
-| 1. Parser | Synthetic GGUF round trip; **corruption matrix** (bad magic and version, overflowing counts, truncation at every byte of the first 4 KiB, overlap, misalignment, duplicate names) | Our test-support GGUF **writer** | Every case is a typed error; no trap |
+| 1. Parser | Synthetic GGUF round trip; **corruption matrix** (bad magic and version, overflowing counts, truncation at every byte (the whole sample file, and the first 4 KiB of a real file), a sweep that changes every header byte, overlap, misalignment, duplicate names) | Our test-support GGUF **writer** | Every case is a typed error; no trap; every `GGUFError` case is reached by some file |
 | 1b. Known answers | The three pinned files in Appendix A | Values from section 4.2 | Exact match, including `dataStart + lastEnd == fileSize` |
-| 1c. Large offsets | Synthetic **sparse** GGUF with a tensor above 4 GiB | Hand-computed | Correct read on CPU and GPU (guards 32-bit offset bugs) |
+| 1c. Large offsets | Synthetic **sparse** GGUF with a tensor above 4 GiB | Hand-computed | Correct read on the CPU (M1) and on the GPU (M5, once the weight store exists). Guards 32-bit offset bugs |
 | 2. Formats | Byte-exact fixtures per type (C3, C4, later C5) | Hand-derived bytes; Double reference | Exact bytes; error metrics within bound |
 | 3. Tokenizer | ≥ 40 strings per model: ASCII, contractions, digits, leading/trailing/repeated spaces, newlines, tabs, emoji, CJK, accents, special tokens; plus random Unicode fuzz | **Golden IDs** from llama.cpp `llama-tokenize` (preferred) or Hugging Face `tokenizers`; round trip | IDs identical; `decode(encode(s)) == s` |
 | 4. Kernels | Each Metal kernel vs its CPU function on random and real-weight slices | CPU oracle | Calibrated per kernel (start at abs 4e-5 + rel 8e-5 as in [P035]); report cosine and max error ([P034]) |
@@ -565,7 +567,7 @@ The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationS
 
 **Parity is rank- and tolerance-based, not bit-exact** (C11).
 
-**Test data policy.** No weights in git. Tests that need a real model read `SWIFTINFER_MODELS`; if a file is absent the test is **skipped with a visible message**, never silently passed. Golden JSON is small and committed. Golden files require a reference run: llama.cpp is not installed here (decision D-2 in section 13).
+**Test data policy.** No weights in git. Tests that need a real model read `SWIFTINFER_MODELS`; if a file is absent the test is **skipped with a visible message**, never silently passed. `scripts/fetch-models.sh` (`list`, `get`, `headers`) puts the files in `models/` or `$SWIFTINFER_MODELS`; header-only copies in `models/headers/` serve the M1 known answers only. `scripts/test.sh` repeats the skip count at the end. Golden JSON is small and committed. Golden files require a reference run: llama.cpp is not installed here (decision D-2 in section 13).
 
 ---
 
@@ -603,9 +605,11 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **Exit:** the three Appendix A files reproduce every 4.2 value exactly. The corruption matrix passes. The sparse above-4 GiB fixture reads correctly.
 - **Course:** [P036], [P002].
 - **Watch out:** metadata arrays hold about 100,000 strings; measure parse time and parse lazily if it is slow.
+- **Result (2026-12-09), every exit criterion met:** the three Appendix A files reproduce every section 4.2 value exactly (SmolLM2 Q8_0 from the full file; the two OLMoE files from header-only sparse copies of the true size, for which `dataStart + last tensor end == file size` holds against the real size). 35 tests pass: a hand-assembled 352-byte file, 52 corruption cases that together reach every `GGUFError` case, truncation at every byte, a sweep that changes every header byte, a sparse tensor above 4 GiB with a decoy 4 GiB earlier, and the known answers. Five bugs planted on purpose in the parser (a 32-bit offset, no overlap check, no range check, any byte as a boolean, no alignment padding) were each caught; the missing range check crashed the test process instead of failing it, because the range check also guards the `Int` conversion after it. Metadata parse time, release build, 8 runs each: 9.4 to 9.6 ms for SmolLM2 (two outliers near 20 ms) and 8.5 to 9.1 ms for the OLMoE headers (outliers up to 10.6 ms), over about 147,000 and 150,000 array elements, so eager parsing stays and the lazy fallback is not needed. Guide: [`docs/guide/01-gguf-reader.md`](../guide/01-gguf-reader.md).
+- **Deviations:** (1) `GGMLType` (ids, block size, bytes per block, `rowByteCount`) moved from M2 to M1, because a tensor's byte count and the "is the file long enough" check need it. It lives in `Formats/GGMLType.swift`; M2 adds decoding and dot products. (2) The GPU half of layer 1c (a Metal buffer bound to the mapping at an offset above 4 GiB) moved to M5, where the weight store exists. (3) New: `scripts/fetch-models.sh` with a `headers` mode, and `scripts/test.sh` now fails when a `--filter` matches no tests (`swift test` exits 0 in that case). (4) New header facts, now in section 4.2: the OLMoE files have no `rope.dimension_count`, and the Q4_0 file has 38 keys with its directory ending at byte 1,782,235.
 
 ### M2 · Tensor formats and CPU dequantization (M)
-- **Build:** `GGMLType`, F16, BF16, Q8_0, Q4_0 decoding and `dot`; byte-exact fixtures; error metrics.
+- **Build:** F16, BF16, Q8_0, Q4_0 decoding and `dot`; byte-exact fixtures; error metrics. (`GGMLType` has existed since M1.)
 - **Exit:** every fixture passes; Q8_0 round-trip error is bounded by half a quantization step per element; Q4_0 nibble order is proven by a fixture that would fail with adjacent-pair packing (C4).
 - **Course:** [P029] to [P034].
 
@@ -819,13 +823,20 @@ Files verified on 2026-12-09. Hugging Face repositories can be re-uploaded, so `
 
 Download URLs follow `https://huggingface.co/<repo>/resolve/<revision>/<file>`; pinning the revision makes the URL immutable.
 
+**Header-only copies.** `scripts/fetch-models.sh headers olmoe-q8 olmoe-q4` fetches the first 2,097,152 bytes of each OLMoE file (its header and tensor directory end before byte 1,782,240) and makes a sparse file of the true size. The prefixes hash to the values below `[local]`, computed on 2026-12-09 from our own range request at the pinned revision. That is trust on first use, anchored by the immutable revision URL and cross-checked by the known answers in the next table.
+
+| File | SHA-256 of its first 2,097,152 bytes |
+| --- | --- |
+| `olmoe-1b-7b-0924-instruct-q8_0.gguf` | `f90404c57bfda9b3f1c504e984c2de235fad5bdd6a84f088746642d6ae309384` |
+| `olmoe-1b-7b-0924-instruct-q4_0.gguf` | `e3390431bc1ca6cdd42af75d9c6bb63d401bf0c384fc9fe5ee187faa11f608a4` |
+
 **Known answers for M1 tests** (exact; `GGUF version 3`, `general.alignment` absent so 32):
 
 | | SmolLM2 Q8_0 | OLMoE Q8_0 | OLMoE Q4_0 |
 | --- | --- | --- | --- |
 | Tensor count | 272 | 195 | 195 |
-| Metadata key count | 37 | 38 | n/a |
-| Tensor-info section ends at byte | 1,785,944 | 1,782,235 | n/a |
+| Metadata key count | 37 | 38 | 38 |
+| Tensor-info section ends at byte | 1,785,944 | 1,782,235 | 1,782,235 |
 | Data section starts at byte | 1,785,952 | 1,782,240 | 1,782,240 |
 | Type histogram | F32 61, Q8_0 211 | F32 81, Q8_0 114 | F32 81, Q4_0 113, Q6_K 1 |
 | Last tensor (`output_norm.weight`) offset | 143,023,104 | 7,358,152,704 | 3,926,247,424 |
@@ -1031,3 +1042,4 @@ data: {"type":"response.completed","sequence_number":9,"response":<response, com
 | --- | --- | --- |
 | 1 | 2026-12-09 | Initial plan, M0 to M10. |
 | 2 | 2026-12-09 | Added the OpenAI-compatible server (M11, M12; sections 2, 4.5, 7.11, D12 to D14, layer 10 in section 8, R15 to R19, D-9 to D-13, Appendix C) after the question whether Chat Completions and Responses endpoints were planned (they were not). Moved the `chat` REPL and multi-turn presets from M10 to M6, where prefix reuse already needed them. Changed C14 so that user text never parses as special tokens. The M8 cut line and the five acceptance items are unchanged. |
+| 3 | 2026-12-09 | M1 results. Moved `GGMLType` from M2 to M1 (byte counts need it). Split layer 1c: CPU at M1, GPU at M5. Recorded two header facts the plan lacked: OLMoE has no `rope.dimension_count`, and the Q4_0 file has 38 keys with its directory ending at byte 1,782,235. Added `fetch-models.sh headers` and the pinned prefix hashes (Appendix A). The M8 cut line and the five acceptance items are unchanged. |

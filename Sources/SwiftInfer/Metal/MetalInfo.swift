@@ -48,15 +48,6 @@ public func metalInfoReport(quick: Bool = false) throws -> String {
     let dispatch = try context.measureDispatchCost(dispatches: 1000, runs: 5)
     let kernels = context.library.functionNames.sorted()
 
-    func grouped(_ value: Int) -> String {
-        let digits = String(value)
-        var out = ""
-        for (offset, character) in digits.reversed().enumerated() {
-            if offset > 0 && offset % 3 == 0 { out.append(",") }
-            out.append(character)
-        }
-        return String(out.reversed())
-    }
     func yesNo(_ value: Bool) -> String { value ? "yes" : "NO" }
     func fixed(_ value: Double, _ digits: Int = 1) -> String { String(format: "%.\(digits)f", value) }
 
@@ -65,12 +56,12 @@ public func metalInfoReport(quick: Bool = false) throws -> String {
     Device
       name                     \(device.name)
       unified memory           \(yesNo(device.unifiedMemory))
-      recommended working set  \(grouped(device.recommendedMaxWorkingSetMiB)) MiB
-      max buffer length        \(grouped(device.maxBufferLengthMiB)) MiB
-      max threadgroup memory   \(grouped(device.maxThreadgroupMemoryBytes)) B
-      max threads/threadgroup  \(grouped(device.maxThreadsPerThreadgroup))
+      recommended working set  \(groupedDigits(device.recommendedMaxWorkingSetMiB)) MiB
+      max buffer length        \(groupedDigits(device.maxBufferLengthMiB)) MiB
+      max threadgroup memory   \(groupedDigits(device.maxThreadgroupMemoryBytes)) B
+      max threads/threadgroup  \(groupedDigits(device.maxThreadsPerThreadgroup))
       SIMD width               \(device.simdWidth)
-      page size                \(grouped(device.pageSizeBytes)) B
+      page size                \(groupedDigits(device.pageSizeBytes)) B
 
     Runtime shader compile (\(kernels.count) kernels: \(kernels.joined(separator: ", ")))
       this process   library \(fixed(context.compileSeconds * 1000, 0)) ms, pipelines \(fixed(pipelineSeconds * 1000, 0)) ms
@@ -80,7 +71,7 @@ public func metalInfoReport(quick: Bool = false) throws -> String {
     Memory bandwidth (\(size) streaming read, \(bandwidth.runs) runs)
       best \(fixed(bandwidth.bestGBps, 0)) GB/s, mean \(fixed(bandwidth.meanGBps, 0)) GB/s; GPU result matches CPU: \(yesNo(bandwidth.verified))
 
-    Dispatch cost (\(grouped(dispatch.dispatches)) dependent dispatches, one encoder, best of \(dispatch.runs))
+    Dispatch cost (\(groupedDigits(dispatch.dispatches)) dependent dispatches, one encoder, best of \(dispatch.runs))
       \(fixed(dispatch.gpuMicroseconds)) us GPU, \(fixed(dispatch.wallMicroseconds)) us wall, \(fixed(dispatch.encodeMicroseconds)) us encode, each; counter check: \(yesNo(dispatch.verified))
 
     """
