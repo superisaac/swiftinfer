@@ -40,8 +40,17 @@ public struct CPUModel: DecoderBackend {
     }
 
     public mutating func step(token: Int, position: Int) throws -> [Float] {
+        try step(token: token, position: position, capture: nil)
+    }
+
+    /// Runs one token, and hands every named intermediate to `capture` in the order it is computed (`CaptureName` lists them).
+    /// This is the oracle side of the per-layer comparison with the Metal model (course P042); the logits are the same with or
+    /// without a closure.
+    public mutating func step(token: Int, position: Int, capture: CaptureHandler?) throws -> [Float] {
         let config = weights.config
         let file = weights.file
+        /// The name is only built when somebody is listening.
+        func note(_ name: @autoclosure () -> String, _ values: [Float]) { capture?(name(), values) }
 
         // Everything that can be checked is checked before the cache is touched.
         guard (0..<vocabularySize).contains(token) else {
@@ -57,31 +66,45 @@ public struct CPUModel: DecoderBackend {
         let startLength = cache.length
         do {
             var residual = try file.dequantizeRow(token, of: weights.tokenEmbedding)
+            note(CaptureName.embedding, residual)
             let angles = RopeAngles(
                 position: position, rotatedFeatures: config.ropeDimensionCount, base: config.ropeFrequencyBase)
 
             for (index, layer) in weights.layers.enumerated() {
                 // Attention
                 let attentionInput = cpuRMSNorm(residual, weight: layer.attentionNorm, epsilon: config.rmsEpsilon)
+                note(CaptureName.attentionNorm(index), attentionInput)
                 var query = try cpuGEMV(layer.query, in: file, x: attentionInput)
                 var key = try cpuGEMV(layer.key, in: file, x: attentionInput)
                 let value = try cpuGEMV(layer.value, in: file, x: attentionInput)
                 cpuRope(&query, angles: angles, headCount: config.headCount, headDimension: config.headDimension, style: config.spec.ropeStyle)
                 cpuRope(&key, angles: angles, headCount: config.headCountKV, headDimension: config.headDimension, style: config.spec.ropeStyle)
+                note(CaptureName.query(index), query)
+                note(CaptureName.key(index), key)
+                note(CaptureName.value(index), value)
                 try cache.append(layer: index, position: position, key: key, value: value)
                 let attended = cpuAttention(
                     query: query, cache: cache, layer: index, visible: position + 1, queryHeadCount: config.headCount)
+                note(CaptureName.attentionContext(index), attended)
                 residual = cpuAdd(residual, try cpuGEMV(layer.output, in: file, x: attended))
+                note(CaptureName.attentionResidual(index), residual)
 
                 // Feed-forward
                 let feedForwardInput = cpuRMSNorm(residual, weight: layer.feedForwardNorm, epsilon: config.rmsEpsilon)
+                note(CaptureName.feedForwardNorm(index), feedForwardInput)
                 let gate = try cpuGEMV(layer.gate, in: file, x: feedForwardInput)
                 let up = try cpuGEMV(layer.up, in: file, x: feedForwardInput)
-                residual = cpuAdd(residual, try cpuGEMV(layer.down, in: file, x: cpuSwiGLU(gate: gate, up: up)))
+                let activated = cpuSwiGLU(gate: gate, up: up)
+                note(CaptureName.feedForwardActivation(index), activated)
+                residual = cpuAdd(residual, try cpuGEMV(layer.down, in: file, x: activated))
+                note(CaptureName.layerOutput(index), residual)
             }
 
             let finalInput = cpuRMSNorm(residual, weight: weights.outputNorm, epsilon: config.rmsEpsilon)
-            return try cpuGEMV(weights.outputProjection, in: file, x: finalInput)
+            note(CaptureName.finalNorm, finalInput)
+            let logits = try cpuGEMV(weights.outputProjection, in: file, x: finalInput)
+            note(CaptureName.logits, logits)
+            return logits
         } catch {
             // A failure half way leaves the layers that had run one position ahead. Cutting back to the length the step
             // started with repairs that, and cannot fail: the length is at most what every layer holds.

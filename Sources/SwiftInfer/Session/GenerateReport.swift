@@ -4,7 +4,8 @@
 // (the CLI writes it to standard error), so that standard output holds the text and nothing else.
 //
 // Course: P044 and P047 (the honest report). Prefill and decode are timed separately and each is labelled by what it did: the
-// backend's name is printed, a CPU run is never called a Metal run, and nothing here is a modeled number.
+// backend's name is printed, a CPU run is never called a Metal run, and nothing here is a modeled number. The same code runs
+// either backend (`DecoderBackend`); only the rows that describe the backend differ.
 
 import Foundation
 
@@ -31,13 +32,10 @@ public struct GenerateOptions: Sendable {
 }
 
 public enum GenerateError: Error, Equatable, CustomStringConvertible {
-    case backendNotBuilt(BackendKind)
     case invalidContext(Int)
 
     public var description: String {
         switch self {
-        case .backendNotBuilt(let kind):
-            return "the \(kind.rawValue) backend is not built yet (it arrives with milestone M5); use --backend cpu"
         case .invalidContext(let value):
             return "--ctx \(value) is invalid: the context must hold at least one position"
         }
@@ -46,7 +44,6 @@ public enum GenerateError: Error, Equatable, CustomStringConvertible {
 
 /// Runs the whole command. Returns the report text.
 public func runGenerate(path: String, options: GenerateOptions, emit: (String) -> Void) throws -> String {
-    guard options.backend == .cpu else { throw GenerateError.backendNotBuilt(options.backend) }
     if let context = options.contextLength, context < 1 { throw GenerateError.invalidContext(context) }
 
     let clock = ContinuousClock()
@@ -59,8 +56,39 @@ public func runGenerate(path: String, options: GenerateOptions, emit: (String) -
 
     let needed = promptTokens.count + options.maxTokens
     let capacity = options.contextLength ?? max(1, min(config.contextLength, needed))
-    let model = try CPUModel(weights: weights, capacity: capacity)
-    var session = try GenerationSession(backend: model, tokenizer: tokenizer)
+
+    switch options.backend {
+    case .cpu:
+        let model = try CPUModel(weights: weights, capacity: capacity)
+        return try generateAndReport(
+            backend: model, layout: model.cache.layout,
+            backendRows: [("backend", "cpu: the readable reference implementation, which favors clarity over speed")],
+            path: path, options: options, weights: weights, tokenizer: tokenizer, promptTokens: promptTokens, capacity: capacity,
+            clock: clock, loadStart: loadStart, emit: emit)
+    case .metal:
+        let model = try MetalModel(weights: weights, capacity: capacity)
+        let device = model.context.device.name
+        return try generateAndReport(
+            backend: model, layout: model.kvLayout,
+            backendRows: [
+                ("backend", "metal: \(device), one command buffer per token"),
+                ("shaders", String(format: "compiled at start-up: library %.0f ms, pipelines %.0f ms",
+                                   model.context.compileSeconds * 1000, model.pipelineSeconds * 1000)),
+                ("weights", "\(formatByteCount(model.store.mappedBytes)): the mapped file itself, bound to the GPU without a copy (\(String(format: "%.1f", model.weightBufferSeconds * 1000)) ms)"),
+            ],
+            path: path, options: options, weights: weights, tokenizer: tokenizer, promptTokens: promptTokens, capacity: capacity,
+            clock: clock, loadStart: loadStart, emit: emit)
+    }
+}
+
+/// Runs the generation on `backend` and writes the report. Everything that is the same for both backends is here.
+private func generateAndReport<Backend: DecoderBackend>(
+    backend: Backend, layout: KVLayout, backendRows: [(String, String)], path: String, options: GenerateOptions, weights: ModelWeights,
+    tokenizer: Tokenizer, promptTokens: [Int], capacity: Int, clock: ContinuousClock, loadStart: ContinuousClock.Instant,
+    emit: (String) -> Void
+) throws -> String {
+    let config = weights.config
+    var session = try GenerationSession(backend: backend, tokenizer: tokenizer)
     let loadSeconds = seconds(loadStart.duration(to: clock.now))
 
     let request = GenerationRequest(
@@ -75,12 +103,11 @@ public func runGenerate(path: String, options: GenerateOptions, emit: (String) -
     func rate(_ count: Int, _ seconds: Double) -> String {
         seconds > 0 ? String(format: "%.1f tokens/s", Double(count) / seconds) : "n/a"
     }
-    let layout = session.backend.cache.layout
     var lines: [String] = []
     func row(_ label: String, _ value: String) { lines.append(label.padding(toLength: 14, withPad: " ", startingAt: 0) + value) }
     let name = URL(fileURLWithPath: path).lastPathComponent
     row("model", "\(printable(name)) (\(config.architecture), \(config.blockCount) blocks, \(weights.outputIsTied ? "tied" : "separate") output head)")
-    row("backend", "cpu: the readable reference implementation, which favors clarity over speed")
+    for (label, value) in backendRows { row(label, value) }
     row("load", String(format: "%.0f ms (the weights stay memory-mapped: pages are read as they are first used)", loadSeconds * 1000))
     row("KV cache", "\(groupedDigits(layout.capacity)) positions, \(formatByteCount(layout.budgetBytes)) (\(formatByteCount(layout.bytesPerPosition)) per position)")
     if capacity > config.contextLength {

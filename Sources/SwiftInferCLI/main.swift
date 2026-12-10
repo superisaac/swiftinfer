@@ -20,7 +20,7 @@ Usage:
                                     --skip-missing-bytes: drop bytes the vocabulary has no token for (llama.cpp does);
                                     the default is an error, because a dropped byte silently changes the prompt.
   swiftinfer tokenize FILE --info   What the tokenizer in FILE contains, including every special token.
-  swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu] [--temp T] [--top-k K] [--top-p P]
+  swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K] [--top-p P]
                       [--seed S] [--ctx N] [--no-parse-special] [--special]
                                     Continue TEXT with the model in FILE. The generated text goes to standard output and a
                                     report (cache size, prefill and decode speed, why it stopped) to standard error.
@@ -31,8 +31,17 @@ Usage:
                                     --ctx N          context size in tokens (default: the prompt plus --max-tokens)
                                     --no-parse-special   treat <|im_start|> and friends in TEXT as ordinary text
                                     --special        write control tokens into the output
-                                    --backend        only cpu exists so far: the readable reference, which is slow
+                                    --backend        cpu (the default) is the readable reference; metal runs on the GPU
+  swiftinfer check [FILE] [--prompt TEXT] [--tokens N]
+                                    Parity of every Metal kernel with its CPU function on random data. With FILE, also the
+                                    first N tokens (default 8) of a prompt through both models, every named intermediate
+                                    compared in order; a mismatch names the first kernel that is wrong. Exit status 1 on failure.
+  swiftinfer bench FILE [--prompt TEXT] [--tokens N] [--backend metal|cpu] [--ctx N]
+                                    How fast the model decodes: the prompt, then N greedy tokens (default 128), run twice.
+                                    Every figure is labeled measured or modeled; the Metal run is also compared with the CPU
+                                    model on the first prompt tokens. Use a release build for numbers you want to quote.
   swiftinfer metal-info [--quick]   GPU limits, runtime shader compile, memory bandwidth, dispatch cost
+  swiftinfer shader-source          The Metal source exactly as the library compiles it (used by scripts/check-shaders.sh).
   swiftinfer help                   Show this text
 
 Run release builds (swift run -c release swiftinfer ...) when you care about the numbers.
@@ -202,6 +211,66 @@ case "generate":
         }
         if isatty(STDOUT_FILENO) != 0 { FileHandle.standardOutput.write(Data("\n".utf8)) }
         FileHandle.standardError.write(Data(report.utf8))
+    } catch {
+        fail("\(error)")
+    }
+
+case "check":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var path: String?
+    var tokens = 8
+    var prompt = "Once upon a time"
+    while let argument = reader.next() {
+        switch argument {
+        case "--tokens": tokens = reader.integer(for: argument)
+        case "--prompt": prompt = reader.value(for: argument)
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for check. Run 'swiftinfer help'.")
+        default:
+            if path != nil { fail("check takes at most one file, but got '\(path!)' and '\(argument)'.") }
+            path = argument
+        }
+    }
+    guard tokens >= 1 else { fail("--tokens must be at least 1.") }
+    do {
+        let outcome = try checkReport(modelPath: path, prompt: prompt, maxTokens: tokens)
+        print(outcome.text, terminator: "")
+        if !outcome.passed { exit(1) }
+    } catch {
+        fail("\(error)")
+    }
+
+case "bench":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var path: String?
+    var options = BenchOptions()
+    while let argument = reader.next() {
+        switch argument {
+        case "--prompt": options.prompt = reader.value(for: argument)
+        case "--tokens": options.decodeTokens = reader.integer(for: argument)
+        case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--backend":
+            let name = reader.value(for: argument)
+            guard let kind = BackendKind(rawValue: name) else {
+                fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.backend = kind
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for bench. Run 'swiftinfer help'.")
+        default:
+            if path != nil { fail("bench takes one file, but got '\(path!)' and '\(argument)'.") }
+            path = argument
+        }
+    }
+    guard let path else { fail("bench needs a GGUF file: swiftinfer bench FILE") }
+    do {
+        print(try runBench(path: path, options: options), terminator: "")
+    } catch {
+        fail("\(error)")
+    }
+
+case "shader-source":
+    if arguments.count > 1 { fail("shader-source takes no arguments.") }
+    do {
+        print(try MetalContext.bundledShaderSource(), terminator: "")
     } catch {
         fail("\(error)")
     }

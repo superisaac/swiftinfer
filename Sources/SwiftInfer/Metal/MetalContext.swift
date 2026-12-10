@@ -17,6 +17,8 @@ public enum MetalError: Error, CustomStringConvertible {
     case allocationFailed(bytes: Int)
     case invalidArgument(String)
     case commandFailed(String)
+    /// The request is valid, but this build cannot do it on the GPU yet (a weight format with no kernel, a context that is too long).
+    case unsupported(String)
 
     public var description: String {
         switch self {
@@ -36,6 +38,8 @@ public enum MetalError: Error, CustomStringConvertible {
             return "invalid argument: \(reason)"
         case .commandFailed(let reason):
             return "GPU command failed: \(reason)"
+        case .unsupported(let reason):
+            return "not supported on the GPU: \(reason)"
         }
     }
 }
@@ -55,6 +59,9 @@ public final class MetalContext {
     public let compileSeconds: Double
 
     private var pipelineCache: [String: MTLComputePipelineState] = [:]
+
+    /// How many command buffers this context has committed. A decode step must commit exactly one (plan D4), and the tests read this.
+    public internal(set) var commandBuffersCommitted = 0
 
     /// Builds a context from the shaders bundled with the library.
     public convenience init() throws {
@@ -84,7 +91,7 @@ public final class MetalContext {
     /// Concatenates every `.metal` resource into one source string. `Common.metal` goes first because the
     /// other files rely on its includes; the rest are sorted by name so the result is deterministic.
     /// A `#line` directive before each file makes compiler messages name the real file.
-    static func bundledShaderSource() throws -> String {
+    public static func bundledShaderSource() throws -> String {
         guard let directory = Bundle.module.url(forResource: "Shaders", withExtension: nil) else {
             throw MetalError.shaderResourceMissing("Shaders")
         }
@@ -145,6 +152,7 @@ public final class MetalContext {
         encoder.endEncoding()
         let commitTime = DispatchTime.now().uptimeNanoseconds
         commandBuffer.commit()
+        commandBuffersCommitted += 1
         commandBuffer.waitUntilCompleted()
         let doneTime = DispatchTime.now().uptimeNanoseconds
         guard commandBuffer.status == .completed else {

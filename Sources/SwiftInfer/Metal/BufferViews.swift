@@ -16,12 +16,12 @@ extension MTLBuffer {
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
-    /// Copies `values` into the start of the buffer. Same invariant as `read`.
-    func write<T>(_ values: [T]) {
-        precondition(values.count * MemoryLayout<T>.stride <= length, "write past the end of the buffer")
+    /// Copies `values` into the buffer, starting `byteOffset` bytes in. Same invariant as `read`.
+    func write<T>(_ values: [T], atByte byteOffset: Int = 0) {
+        precondition(byteOffset >= 0 && byteOffset + values.count * MemoryLayout<T>.stride <= length, "write past the end of the buffer")
         values.withUnsafeBytes { source in
             guard let base = source.baseAddress else { return }
-            contents().copyMemory(from: base, byteCount: source.count)
+            (contents() + byteOffset).copyMemory(from: base, byteCount: source.count)
         }
     }
 }

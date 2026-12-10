@@ -384,13 +384,9 @@ struct GenerationSessionTests {
         }
     }
 
-    @Test("runGenerate refuses what it cannot do, with errors that say so: the Metal backend, a zero context, a context too small")
+    @Test("runGenerate refuses what it cannot do, with errors that say so: a zero context, a context too small, a missing file")
     func runGenerateErrors() throws {
         try Self.withTinyFile { path in
-            var metal = GenerateOptions(prompt: "Hi")
-            metal.backend = .metal
-            #expect(throws: GenerateError.backendNotBuilt(.metal)) { try runGenerate(path: path, options: metal) { _ in } }
-
             var none = GenerateOptions(prompt: "Hi")
             none.contextLength = 0
             #expect(throws: GenerateError.invalidContext(0)) { try runGenerate(path: path, options: none) { _ in } }
@@ -400,7 +396,6 @@ struct GenerationSessionTests {
             #expect(throws: SessionError.self) { try runGenerate(path: path, options: small) { _ in } }
         }
         #expect(throws: GGUFError.self) { try runGenerate(path: "/nonexistent/model.gguf", options: GenerateOptions(prompt: "Hi")) { _ in } }
-        #expect(GenerateError.backendNotBuilt(.metal).description.contains("M5"))
     }
 
     @Test("runGenerate refuses a file of an architecture it does not implement, before any text is written")

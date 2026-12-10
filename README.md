@@ -6,7 +6,7 @@ The plan, the milestone list and the progress tracker are in [`docs/plans/initia
 
 ## Requirements
 
-An Apple Silicon Mac with macOS 15 or later and a Swift 6.2 or newer toolchain. The Command Line Tools are enough; Xcode is not needed.
+An Apple Silicon Mac with macOS 15 or later and a Swift 6.2 or newer toolchain. The Command Line Tools are enough; Xcode is not needed. With Xcode and its Metal Toolchain, `scripts/check-shaders.sh` can also lint the shaders offline; without them it says it skipped.
 
 ## Build, run, test
 
@@ -18,12 +18,18 @@ scripts/fetch-models.sh get smollm2-135m-q8                              # 138 M
 .build/release/swiftinfer inspect models/SmolLM2-135M-Instruct-Q8_0.gguf # what a GGUF file says about itself
 .build/release/swiftinfer tokenize models/SmolLM2-135M-Instruct-Q8_0.gguf "Hello, world!"  # token IDs, one per line
 .build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf --prompt "Once upon a time" --max-tokens 32  # the CPU model, about 30 tokens per second
+.build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf --prompt "Once upon a time" --max-tokens 32 --backend metal  # the same text from the GPU, roughly 250 to 290 tokens per second
+.build/release/swiftinfer check            # every Metal kernel against its CPU function, on random data (no model file needed)
+.build/release/swiftinfer check models/SmolLM2-135M-Instruct-Q8_0.gguf   # and the real model on both backends, capture by capture
+.build/release/swiftinfer bench models/SmolLM2-135M-Instruct-Q8_0.gguf   # prefill and decode speed next to the modeled memory ceiling
 scripts/test.sh                            # import allow-list check, then the unit tests
+scripts/test.sh --validate                 # the Metal tests again under Metal's validation layers, then the gate that scans their output
+scripts/check-shaders.sh                   # offline lint of the shaders (needs Xcode's Metal Toolchain; says so when it skips)
 ```
 
-`generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped) to standard error. `--temp`, `--top-k`, `--top-p` and `--seed` switch from greedy decoding to seeded sampling; `swiftinfer help` lists the rest. Only the CPU backend exists so far: it is the readable reference that the Metal backend will be measured against.
+`generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped) to standard error. `--temp`, `--top-k`, `--top-p` and `--seed` switch from greedy decoding to seeded sampling; `swiftinfer help` lists the rest. There are two backends. `--backend cpu`, the default, is the readable reference. `--backend metal` runs the same model on the GPU: the weights stay in the memory-mapped file, a whole token is one command buffer, and the tests require the same text as the CPU backend. It is a baseline: `bench` measures about a tenth of what the memory bandwidth would allow, and says so in its report.
 
-`scripts/test.sh` rather than `swift test`: without Xcode, Swift Testing needs an extra compiler flag, and the script adds it. It also checks that the sources import only Foundation and Metal and that `Package.swift` declares no dependencies.
+`scripts/test.sh` rather than `swift test`: without Xcode, Swift Testing needs an extra compiler flag, and the script adds it. It also checks that the sources import only Foundation and Metal and that `Package.swift` declares no dependencies. With `--validate` it runs the Metal tests with Metal's API and shader validation turned on. Validation reports an out-of-bounds access only as a line of output, and the tests still pass, so the script scans the output, and it also fails when a deliberately broken kernel is *not* reported.
 
 Model weights are never committed (`models/` and `*.gguf` are git-ignored). `scripts/fetch-models.sh list` shows the pinned files. Tests that need a model file are skipped, with a visible message, until it has been fetched; `scripts/fetch-models.sh headers olmoe-q8 olmoe-q4` fetches only the 2 MiB headers of the two large OLMoE files, which is all the M1 tests, the OLMoE checks of M2 (the first rows of their embedding matrix lie inside those 2 MiB) and the OLMoE checks of M3 (a tokenizer lives in the metadata) need. The SmolLM2 checks of M2 need the complete file, and so do the M4 checks that run the model.
 
