@@ -179,6 +179,20 @@ struct MetalModelTests {
         #expect(restarted == (try initial.step(token: first[0], position: 0)))
     }
 
+    @Test("M6 · prefix reuse on the GPU: a warm prefill truncates the cache to the common prefix and gives a cold run's logits bit for bit")
+    func warmPrefillMatchesCold() throws {
+        let model = TinyModel(TinyModelSpec(vocabulary: 266, seed: 7, includeToyTokenizer: true))
+        let file = try model.file()
+        var session = try GenerationSession(
+            backend: try MetalModel(weights: try ModelWeights(file: file), capacity: 16), tokenizer: try Tokenizer(file: file))
+        let tokens = [72, 105, 33, 65, 66]
+        let cold = try session.prefill(tokens)
+        let warm = try session.prefill(tokens)
+        #expect(warm.reused == tokens.count - 1)
+        #expect(warm.logits == cold.logits)
+        #expect(session.backend.cachedLength == tokens.count)
+    }
+
     @Test("after a run the GPU cache holds what the CPU cache holds, in the same layout, key after RoPE and value unrotated",
           arguments: [TinyModelSpec(), TinyModelSpec(kvHeads: 1), TinyModelSpec(kvHeads: 4, ropeDimensions: 4), TinyModelSpec(blocks: 3, keyLength: 16)])
     func cacheContents(spec: TinyModelSpec) throws {

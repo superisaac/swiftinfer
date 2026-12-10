@@ -254,6 +254,33 @@ struct MetalKernelTests {
         }
     }
 
+    @Test("both cache orders are checked: kv_append writes the slots each layout names, and attention gives the same answer (P024, M6)")
+    func tokenMajorCache() throws {
+        let parity = try parity()
+        for style in KVLayoutStyle.allCases {
+            for (heads, visible, capacity) in [(3, 17, 40), (1, 129, 200), (4, 1, 8)] {
+                let appended = try parity.kvAppend(layers: 2, heads: heads, headDimension: 16, capacity: capacity,
+                                                   layer: 1, position: 7, style: style)
+                #expect(appended.difference.maxAbsoluteError == 0, "\(style) \(appended.shape)")
+                expectPass(try parity.attention(layers: 2, kvHeads: heads, queryHeads: heads * 2, headDimension: 16,
+                                                capacity: capacity, layer: 1, visible: visible, style: style))
+            }
+        }
+        // The same logical cache in either order must give the same answer, and it must be the one worked out by hand:
+        // q . k0 = 2 and q . k1 = 0, scaled by 1/sqrt(4) = 1/2, so the scores are 1 and 0 and the weights e/(e+1) and 1/(e+1).
+        let gpu = try GPU()
+        let keys: [[[Float]]] = [[[1, 2, 3, 4], [0, 1, 0, 0]]]
+        let values: [[[Float]]] = [[[10, 20, 30, 40], [1, 2, 3, 4]]]
+        let query: [Float] = [2, 0, 0, 0]
+        let head = try gpu.attention(query: query, keys: keys, values: values, queryHeads: 1, style: .headMajor)
+        let token = try gpu.attention(query: query, keys: keys, values: values, queryHeads: 1, style: .tokenMajor)
+        let weight = exp(1.0) / (exp(1.0) + 1)
+        let expected = (0..<4).map { Float(weight * Double(values[0][0][$0]) + (1 - weight) * Double(values[0][1][$0])) }
+        #expect(head.maxDifference(from: expected) < 1e-5, "\(head)")
+        #expect(token.maxDifference(from: expected) < 1e-5, "\(token)")
+        #expect(head.maxDifference(from: token) < 1e-6, "the order changes addresses, not results")
+    }
+
     // MARK: attention
 
     @Test("attention_decode: grouped heads, head sizes of 8 to 256, and contexts around a simdgroup and a threadgroup, up to 4096")

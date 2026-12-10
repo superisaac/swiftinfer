@@ -6,11 +6,21 @@
 //   keys and values:  [layer][kvHead][position][headDim]  Float32, `capacity` positions reserved per layer and head
 //
 // Head-major order puts all positions of one head next to each other, so the attention kernel reads one head's keys with unit
-// stride. The plan asks M6 to justify that choice by measurement against token-major order, so the layout lives behind
-// `offset(layer:head:position:)` and nothing else computes an address: changing the layout means changing this file.
+// stride. The plan asks M6 to justify that choice by measurement against token-major order, so the layout is a parameter and
+// nothing else computes an address: changing the layout means changing this file. Both orders keep the same allocation and the
+// same budget; only `headStride` and `positionStride` differ, and the kernels receive them as arguments.
 //
 // The budget is `2 · L · T · Hkv · dh · b` bytes (P022): two stores, K and V, of `b` bytes per element. For SmolLM2
 // (30 layers, 3 KV heads, 64 features) that is 45 KiB per cached token; OLMoE (16 layers, 16 heads, 128 features) needs 256 KiB.
+
+/// The order of the last three indices of a KV cache. Both orders are a bijection onto the same allocation; they differ in which
+/// index moves fastest, and so in which reads are unit-stride. Plan 7.6 and course P024.
+public enum KVLayoutStyle: String, CaseIterable, Sendable {
+    /// `[layer][head][position][feature]`: a head's positions are next to each other, so attention's key/value scan is contiguous.
+    case headMajor
+    /// `[layer][position][head][feature]`: a position's heads are next to each other, so appending a token writes contiguously.
+    case tokenMajor
+}
 
 public enum KVCacheError: Error, Equatable, CustomStringConvertible {
     case invalidLayout(String)
@@ -48,11 +58,18 @@ public struct KVLayout: Equatable, Sendable {
     public let capacity: Int
     /// Elements in one store (the keys, or the values).
     public let elementCount: Int
+    public let style: KVLayoutStyle
+    /// Elements from one layer to the next: the same in both orders.
+    public let layerStride: Int
+    /// Elements from one head to the next.
+    public let headStride: Int
+    /// Elements from one position to the next.
+    public let positionStride: Int
 
     /// Bytes per element: this engine's cache is Float32 (plan D7; an F16 cache is an optional M9 experiment).
     public static let bytesPerElement = MemoryLayout<Float>.size
 
-    public init(layerCount: Int, headCount: Int, headDimension: Int, capacity: Int) throws {
+    public init(layerCount: Int, headCount: Int, headDimension: Int, capacity: Int, style: KVLayoutStyle = .headMajor) throws {
         for (name, value) in [("layer count", layerCount), ("head count", headCount),
                               ("head dimension", headDimension), ("capacity", capacity)] where value < 1 {
             throw KVCacheError.invalidLayout("the \(name) is \(value), but it must be at least 1")
@@ -71,12 +88,22 @@ public struct KVLayout: Equatable, Sendable {
         self.headDimension = headDimension
         self.capacity = capacity
         self.elementCount = elements
+        self.style = style
+        layerStride = headCount * capacity * headDimension
+        switch style {
+        case .headMajor:
+            headStride = capacity * headDimension
+            positionStride = headDimension
+        case .tokenMajor:
+            headStride = headDimension
+            positionStride = headCount * headDimension
+        }
     }
 
     /// Where the `headDimension` features of one (layer, head, position) start, in the keys and in the values alike.
-    /// This is the only place that knows the order of the three indices.
+    /// This is the only place that knows the order of the three indices; the kernels get the three strides and use the same sum.
     public func offset(layer: Int, head: Int, position: Int) -> Int {
-        ((layer * headCount + head) * capacity + position) * headDimension
+        layer * layerStride + head * headStride + position * positionStride
     }
 
     /// Bytes allocated for both stores: `2 · L · T · Hkv · dh · b`. The allocation equals this exactly.

@@ -18,6 +18,8 @@ public struct BenchOptions: Sendable {
     public var contextLength: Int?
     /// What the parity row allows a Metal capture to differ from the CPU's by. The tests make it zero to see a failing row.
     public var parityTolerance = modelParityTolerance
+    /// Head-major (the default) or token-major (M6's P024 experiment).
+    public var layoutStyle: KVLayoutStyle = .headMajor
 
     public init() {}
 }
@@ -76,13 +78,13 @@ public func runBench(path: String, options: BenchOptions) throws -> String {
 
     switch options.backend {
     case .cpu:
-        var model = try CPUModel(weights: weights, capacity: capacity)
+        var model = try CPUModel(weights: weights, capacity: capacity, layoutStyle: options.layoutStyle)
         layout = model.cache.layout
         loadSeconds = seconds(loadStart.duration(to: clock.now))
         backendRows = [("backend", "cpu: the readable reference implementation")]
         for _ in 0..<2 { runs.append(try benchRun(backend: &model, promptTokens: promptTokens, decodeTokens: decodeTokens, clock: clock) { nil }) }
     case .metal:
-        let model = try MetalModel(weights: weights, capacity: capacity)
+        let model = try MetalModel(weights: weights, capacity: capacity, layoutStyle: options.layoutStyle)
         gpu = model
         layout = model.kvLayout
         loadSeconds = seconds(loadStart.duration(to: clock.now))
@@ -112,7 +114,7 @@ public func runBench(path: String, options: BenchOptions) throws -> String {
     row("build", "release")
     #endif
     row("load", String(format: "%.0f ms", loadSeconds * 1000))
-    row("KV cache", "\(groupedDigits(layout.capacity)) positions, \(formatByteCount(layout.budgetBytes))")
+    row("KV cache", "\(groupedDigits(layout.capacity)) positions, \(formatByteCount(layout.budgetBytes)); \(layout.style.rawValue)")
     row("prompt", "\(promptTokens.count) token\(promptTokens.count == 1 ? "" : "s"), then \(decodeTokens) greedy tokens in each of two runs")
 
     let first = runs[0]

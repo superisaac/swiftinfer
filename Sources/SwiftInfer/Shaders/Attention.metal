@@ -1,7 +1,9 @@
 // The KV cache write and single-token attention over it (course P022, P023 and P018; plan 7.6 and 7.8).
 //
-// The cache is two Float32 buffers, `keys` and `values`, laid out `[layer][kvHead][position][headDimension]` (head-major, plan
-// 7.6). `KVLayout.offset` on the Swift side and the expression `slot` below are the same formula, and a test makes them agree.
+// The cache is two Float32 buffers, `keys` and `values`, in one of the two orders of plan 7.6 (the default is head-major,
+// `[layer][kvHead][position][headDimension]`). `KVLayout.offset` on the Swift side and the `slot`/`base` expressions below are
+// the same sum of three strides, and a test makes them agree in both orders. The host passes the strides so that the M6 layout
+// experiment needs no second kernel.
 
 // Stores this token's key (already rotated) and value at `position` of `layer`, one thread per element of the
 // `headCount * headDimension` vector. The append happens before attention, so the token attends to itself (P023).
@@ -14,11 +16,14 @@ kernel void kv_append(device const float *key      [[buffer(0)]],
                       constant uint &capacity      [[buffer(6)]],
                       constant uint &layer         [[buffer(7)]],
                       constant uint &position      [[buffer(8)]],
+                      constant uint &headStride    [[buffer(9)]],
+                      constant uint &positionStride[[buffer(10)]],
                       uint i [[thread_position_in_grid]]) {
     if (i >= headCount * headDimension) return;
     uint head = i / headDimension;
     uint feature = i % headDimension;
-    ulong slot = ((ulong(layer) * headCount + head) * capacity + position) * headDimension + feature;
+    ulong slot = ulong(layer) * headCount * capacity * headDimension
+               + ulong(head) * headStride + ulong(position) * positionStride + feature;
     keys[slot] = key[i];
     values[slot] = value[i];
 }
@@ -47,6 +52,8 @@ kernel void attention_decode(device const float *query         [[buffer(0)]],
                              constant uint &layer              [[buffer(8)]],
                              constant uint &visible            [[buffer(9)]],
                              constant float &scale             [[buffer(10)]],
+                             constant uint &headStride        [[buffer(11)]],
+                             constant uint &positionStride    [[buffer(12)]],
                              threadgroup float *scores         [[threadgroup(0)]],
                              uint head       [[threadgroup_position_in_grid]],
                              uint tid        [[thread_position_in_threadgroup]],
@@ -57,12 +64,13 @@ kernel void attention_decode(device const float *query         [[buffer(0)]],
     threadgroup float scratch[32];
 
     uint kvHead = head / queriesPerKVHead;
-    ulong base = (ulong(layer) * kvHeadCount + kvHead) * capacity * headDimension;      // position 0 of this layer and KV head
+    // Position 0 of this layer and KV head; both orders share the layer stride and differ in the other two.
+    ulong base = ulong(layer) * kvHeadCount * capacity * headDimension + ulong(kvHead) * headStride;
     device const float *q = query + head * headDimension;
 
     float largest = -INFINITY;
     for (uint p = tid; p < visible; p += threads) {
-        device const float *k = keys + base + ulong(p) * headDimension;
+        device const float *k = keys + base + ulong(p) * positionStride;
         float dot = 0.0f;
         for (uint d = 0; d < headDimension; ++d) dot += q[d] * k[d];
         dot *= scale;
@@ -82,7 +90,7 @@ kernel void attention_decode(device const float *query         [[buffer(0)]],
     for (uint d = tid; d < headDimension; d += threads) {
         device const float *v = values + base + d;
         float total = 0.0f;
-        for (uint p = 0; p < visible; ++p) total += scores[p] * v[ulong(p) * headDimension];
+        for (uint p = 0; p < visible; ++p) total += scores[p] * v[ulong(p) * positionStride];
         out[head * headDimension + d] = total / sum;
     }
 }

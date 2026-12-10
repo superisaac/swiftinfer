@@ -307,8 +307,12 @@ enum TwinCases {
             let keys = try launch.floats([Float](repeating: 0, count: elements), name: "keys", overshoot: overshootBytes, watch: true)
             let values = try launch.floats([Float](repeating: 0, count: elements), name: "values", overshoot: overshootBytes, watch: true)
             let threads = width + (launch.outOfBounds ? extra : 0)
+            // The last two counts are the head-major strides: capacity * dimension from one head to the next, dimension from one
+            // position to the next (M6 gave the kernel the layout's strides instead of a fixed formula).
             try launch.run([.buffer(key), .buffer(value), .buffer(keys), .buffer(values), .count(UInt32(heads)), .count(UInt32(dimension)),
-                            .count(UInt32(capacity)), .count(0), .count(0)], .threads(width: threads, group: threads256))
+                            .count(UInt32(capacity)), .count(0), .count(0),
+                            .count(UInt32(capacity * dimension)), .count(UInt32(dimension))],
+                           .threads(width: threads, group: threads256))
             return keys.read(Float.self, count: elements) + values.read(Float.self, count: elements)
         }, expected: {
             // Position 0 of each head: head h's vector goes to the start of that head's `capacity` slots.
@@ -335,7 +339,8 @@ enum TwinCases {
             let out = try launch.floats([Float](repeating: 0, count: heads * dimension), name: "out")
             let visible = UInt32(capacity + (launch.outOfBounds ? 20 : 0))
             try launch.run([.buffer(query), .buffer(keys), .buffer(values), .buffer(out), .count(UInt32(dimension)), .count(UInt32(heads)),
-                            .count(1), .count(UInt32(capacity)), .count(0), .count(visible), .scalar(0.125)],
+                            .count(1), .count(UInt32(capacity)), .count(0), .count(visible), .scalar(0.125),
+                            .count(UInt32(capacity * dimension)), .count(UInt32(dimension))],
                            .groups(heads, threadsPerGroup: 128, threadgroupMemory: StepEncoder.attentionScoreBytes(visible: Int(visible))))
             return out.read(Float.self, count: heads * dimension)
         }, expected: {

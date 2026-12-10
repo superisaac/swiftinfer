@@ -25,6 +25,8 @@ public struct GenerateOptions: Sendable {
     public var parseSpecial = true
     /// Write control tokens into the output.
     public var renderSpecial = false
+    /// Keep the KV cache (the default) or recompute the full prefix at every step (the M6 ablation).
+    public var usesCache = true
 
     public init(prompt: String) {
         self.prompt = prompt
@@ -92,7 +94,8 @@ private func generateAndReport<Backend: DecoderBackend>(
     let loadSeconds = seconds(loadStart.duration(to: clock.now))
 
     let request = GenerationRequest(
-        promptTokens: promptTokens, maxNewTokens: options.maxTokens, sampling: options.sampling, renderSpecial: options.renderSpecial)
+        promptTokens: promptTokens, maxNewTokens: options.maxTokens, sampling: options.sampling,
+        renderSpecial: options.renderSpecial, usesCache: options.usesCache)
     let result = try session.generate(request) { _, text in
         emit(text)
         return true
@@ -114,9 +117,33 @@ private func generateAndReport<Backend: DecoderBackend>(
         row("note", "the context of \(capacity) positions is longer than the \(config.contextLength) the model was trained on")
     }
     row("prompt", "\(promptTokens.count) token\(promptTokens.count == 1 ? "" : "s")")
-    row("prefill", String(format: "%d tokens in %.2f s (%@)", promptTokens.count, result.prefillSeconds, rate(promptTokens.count, result.prefillSeconds)))
+    if options.usesCache {
+        row("cache", "on: \(result.cachedTokens) prompt token\(result.cachedTokens == 1 ? "" : "s") reused, "
+            + "\(promptTokens.count - result.cachedTokens) prefilled (plan 7.9)")
+    } else {
+        row("cache", "off (ablation): every step recomputes the whole prefix")
+    }
+    row("prefill", String(format: "%d tokens in %.2f s (%@)", promptTokens.count - result.cachedTokens, result.prefillSeconds,
+                          rate(promptTokens.count - result.cachedTokens, result.prefillSeconds)))
     row("decode", String(format: "%d steps in %.2f s (%@)", result.decodeSteps, result.decodeSeconds, rate(result.decodeSteps, result.decodeSeconds)))
     row("finish", "\(result.finishReason.rawValue) after \(result.completionTokens) generated token\(result.completionTokens == 1 ? "" : "s")")
+    // M6: what the attention kernel reads from the cache, modeled from the tensor sizes. Each step reads every visible position.
+    let traffic = weights.trafficModel
+    let kvBytes: Int
+    let kvSteps: Int
+    if options.usesCache {
+        let positions = Array((promptTokens.count - result.cachedTokens)..<promptTokens.count)
+            + Array(promptTokens.count..<(promptTokens.count + result.decodeSteps))
+        kvBytes = traffic.kvBytesRead(positions: positions)
+        kvSteps = positions.count
+    } else {
+        // Every decode step reruns the whole prefix, so the reads are quadratic in the sequence length.
+        kvBytes = traffic.kvBytesReadFromScratch(promptTokens.count)
+            + (0..<result.decodeSteps).reduce(0) { $0 + traffic.kvBytesReadFromScratch(promptTokens.count + $1 + 1) }
+        kvSteps = promptTokens.count + (0..<result.decodeSteps).reduce(0) { $0 + promptTokens.count + $1 + 1 }
+    }
+    row("cache reads", "[modeled] \(formatByteCount(kvBytes)) over \(kvSteps) steps, "
+        + "\(formatByteCount(traffic.kvBytesPerPosition)) per cached position")
     if options.sampling.temperature > 0 {
         // Everything that shaped the draw is listed, so that the report can be used to repeat the run.
         var settings = ["temperature \(options.sampling.temperature)"]

@@ -15,7 +15,14 @@
 //
 // Contract, shared by every caller (plan 7.9): a request is `(promptTokens, maxNewTokens, SamplingParams)`; a callback sees each
 // generated token with the text it completes and returns false to stop; the result carries a `FinishReason` and the counts.
-// Prefix reuse (`cachedTokens`) arrives with M6: every call here starts from an empty cache.
+//
+// Prefix reuse (M6, plan 7.9): the session remembers the token IDs whose keys and values are in the backend's cache. A new
+// prompt keeps the longest common prefix but never all of it (the last prompt token is always run again, so its logits exist),
+// and only the tokens after that prefix are prefilled. The rules are token IDs, not text: a rendered assistant turn may
+// tokenize differently from what was generated, which shortens the common prefix and never makes it wrong.
+//
+// The ablation (M6): `usesCache = false` recomputes the whole prefix for every generated token, from an empty cache, which is
+// the O(T²) side of the comparison in the guide.
 
 import Foundation
 
@@ -53,18 +60,27 @@ public struct GenerationRequest: Sendable {
     public var sampling: SamplingParams
     /// Write the texts of control tokens (such as `<|im_end|>`) into the output. Off by default, as in llama.cpp.
     public var renderSpecial: Bool
+    /// Reuse the pinned token IDs of the previous request and recompute only what follows them (M6). False is the ablation:
+    /// every generated token reruns the whole prefix.
+    public var usesCache: Bool
 
-    public init(promptTokens: [Int], maxNewTokens: Int, sampling: SamplingParams = .greedy, renderSpecial: Bool = false) {
+    public init(
+        promptTokens: [Int], maxNewTokens: Int, sampling: SamplingParams = .greedy, renderSpecial: Bool = false,
+        usesCache: Bool = true
+    ) {
         self.promptTokens = promptTokens
         self.maxNewTokens = maxNewTokens
         self.sampling = sampling
         self.renderSpecial = renderSpecial
+        self.usesCache = usesCache
     }
 }
 
 public struct GenerationResult: Equatable, Sendable {
     public let finishReason: FinishReason
     public let promptTokens: Int
+    /// Prompt tokens whose keys and values were already in the cache and were not run again: the prefix reused (plan 7.9).
+    public let cachedTokens: Int
     /// The generated tokens, in order. The EOS token that ends a generation is not among them.
     public let tokens: [Int]
     public var completionTokens: Int { tokens.count }
@@ -84,6 +100,9 @@ public struct GenerationResult: Equatable, Sendable {
 public struct GenerationSession<Backend: DecoderBackend> {
     public private(set) var backend: Backend
     public let tokenizer: Tokenizer
+    /// The token IDs whose keys and values the backend's cache holds, in order. The cache's length is this count after every
+    /// completed step; a failed step leaves both unchanged.
+    public private(set) var cachedTokenIDs: [Int] = []
 
     /// A backend and a tokenizer must agree on the vocabulary: a logit with no token, or a token with no logit, is a wrong model.
     public init(backend: Backend, tokenizer: Tokenizer) throws {
@@ -105,16 +124,13 @@ public struct GenerationSession<Backend: DecoderBackend> {
             throw SessionError.promptTooLong(tokens: request.promptTokens.count, capacity: backend.capacity)
         }
         var sampler = try Sampler(request.sampling)
-        try backend.truncateCache(to: 0)
 
-        // Prefill: the whole prompt, one token at a time. Only the last logits matter.
+        // Prefill: keep the reusable prefix, run the rest, and use only the last token's logits.
         let clock = ContinuousClock()
         let prefillStart = clock.now
-        var logits: [Float] = []
-        for (position, token) in request.promptTokens.enumerated() {
-            logits = try backend.step(token: token, position: position)
-        }
+        let prefilled = try prefill(request.promptTokens, reuseCache: request.usesCache)
         let prefillSeconds = Self.seconds(prefillStart.duration(to: clock.now))
+        var logits = prefilled.logits
 
         // Decode.
         let decodeStart = clock.now
@@ -132,15 +148,89 @@ public struct GenerationSession<Backend: DecoderBackend> {
             if !onToken(token, piece) { finish = .cancelled; break }
             if tokens.count == request.maxNewTokens { break }                     // finish stays .length
             if backend.cachedLength >= backend.capacity { finish = .contextFull; break }
-            logits = try backend.step(token: token, position: backend.cachedLength)
+            if request.usesCache {
+                logits = try run(token, at: cachedTokenIDs.count)
+            } else {
+                logits = try recompute(cachedTokenIDs + [token])
+            }
             decodeSteps += 1
         }
         let trailing = decoder.finish()
         text += trailing
 
         return GenerationResult(
-            finishReason: finish, promptTokens: request.promptTokens.count, tokens: tokens, text: text, trailingText: trailing,
+            finishReason: finish, promptTokens: request.promptTokens.count, cachedTokens: prefilled.reused,
+            tokens: tokens, text: text, trailingText: trailing,
             prefillSeconds: prefillSeconds, decodeSeconds: Self.seconds(decodeStart.duration(to: clock.now)), decodeSteps: decodeSteps)
+    }
+
+    /// What `prefill` did: the logits of the last prompt token, and how many prompt tokens were already cached.
+    public struct PrefillOutcome: Sendable {
+        public let logits: [Float]
+        public let reused: Int
+    }
+
+    /// Forgets every cached position. `chat`'s `/reset` uses it; a new session would allocate a new cache instead.
+    public mutating func resetCache() throws {
+        try backend.truncateCache(to: 0)
+        cachedTokenIDs.removeAll()
+    }
+
+    /// Runs `tokens` through the model and returns the last token's logits. With `reuseCache`, the longest common prefix of
+    /// `cachedTokenIDs` and `tokens` is kept (but never the whole prompt), the backend is cut back to it, and only the rest is
+    /// run; without it the cache is emptied first. A test compares the logits of a warm and a cold prefill.
+    public mutating func prefill(_ tokens: [Int], reuseCache: Bool = true) throws -> PrefillOutcome {
+        guard !tokens.isEmpty else { throw SessionError.emptyPrompt }
+        guard tokens.count <= backend.capacity else {
+            throw SessionError.promptTooLong(tokens: tokens.count, capacity: backend.capacity)
+        }
+        // The session's record and the backend must describe the same cache. They can only differ after a failure outside the
+        // session's control; cut both back to the shorter one rather than step at the wrong position.
+        if backend.cachedLength != cachedTokenIDs.count {
+            let keep = min(backend.cachedLength, cachedTokenIDs.count)
+            try backend.truncateCache(to: keep)
+            cachedTokenIDs.removeSubrange(keep...)
+        }
+        var reused = 0
+        if reuseCache {
+            reused = Self.commonPrefixLength(cachedTokenIDs, tokens)
+            // Never reuse the whole prompt: the last prompt token must run again so that its logits exist (plan 7.9).
+            if reused == tokens.count { reused = max(0, tokens.count - 1) }
+            try backend.truncateCache(to: reused)
+            cachedTokenIDs.removeSubrange(reused...)
+        } else {
+            try backend.truncateCache(to: 0)
+            cachedTokenIDs.removeAll()
+        }
+        var logits: [Float] = []
+        for (position, token) in tokens.enumerated() where position >= reused {
+            logits = try run(token, at: position)
+        }
+        return PrefillOutcome(logits: logits, reused: reused)
+    }
+
+    /// Runs one token and records it. The backend checks the position against its own length; this keeps the session's record
+    /// in step, and it is the only place `cachedTokenIDs` grows.
+    private mutating func run(_ token: Int, at position: Int) throws -> [Float] {
+        let logits = try backend.step(token: token, position: position)
+        cachedTokenIDs.append(token)
+        return logits
+    }
+
+    /// The ablation: empty the cache and run the whole sequence again, one token at a time.
+    private mutating func recompute(_ tokens: [Int]) throws -> [Float] {
+        try backend.truncateCache(to: 0)
+        cachedTokenIDs.removeAll()
+        var logits: [Float] = []
+        for (position, token) in tokens.enumerated() { logits = try run(token, at: position) }
+        return logits
+    }
+
+    /// The longest common prefix of two token-ID lists. Bytes are not involved: IDs are compared as integers.
+    static func commonPrefixLength(_ first: [Int], _ second: [Int]) -> Int {
+        var length = 0
+        while length < first.count, length < second.count, first[length] == second[length] { length += 1 }
+        return length
     }
 
     private static func seconds(_ duration: Duration) -> Double {

@@ -77,12 +77,14 @@ struct GPU {
 
     /// Attention over a cache that holds `keys[kvHead][position]` and `values[kvHead][position]` in `layer` of `layers`.
     func attention(
-        query: [Float], keys: [[[Float]]], values: [[[Float]]], queryHeads: Int, layer: Int = 0, layers: Int = 1, capacity: Int? = nil
+        query: [Float], keys: [[[Float]]], values: [[[Float]]], queryHeads: Int, layer: Int = 0, layers: Int = 1,
+        capacity: Int? = nil, style: KVLayoutStyle = .headMajor
     ) throws -> [Float] {
         let kvHeads = keys.count
         let positions = keys[0].count
         let dimension = keys[0][0].count
-        let layout = try KVLayout(layerCount: layers, headCount: kvHeads, headDimension: dimension, capacity: capacity ?? positions)
+        let layout = try KVLayout(layerCount: layers, headCount: kvHeads, headDimension: dimension,
+                                  capacity: capacity ?? positions, style: style)
         let cache = try MetalKVCache(layout: layout, context: context)
         var storedKeys = [Float](repeating: 0, count: layout.elementCount)
         var storedValues = storedKeys

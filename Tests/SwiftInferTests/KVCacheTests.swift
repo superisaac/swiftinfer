@@ -33,6 +33,51 @@ struct KVCacheTests {
         #expect(seen == Set(0..<24))
     }
 
+    @Test("token-major is the other order of the same allocation: [layer][position][kvHead][headDim] (P024, M6)")
+    func tokenMajorOffsets() throws {
+        let headMajor = try Self.layout()
+        let tokenMajor = try KVLayout(layerCount: 2, headCount: 2, headDimension: 2, capacity: 3, style: .tokenMajor)
+        #expect(tokenMajor.style == .tokenMajor && headMajor.style == .headMajor)
+        // Hkv = 2, dh = 2, T = 3: layer stride 12, head stride 2, position stride 4.
+        #expect(tokenMajor.offset(layer: 0, head: 0, position: 0) == 0)
+        #expect(tokenMajor.offset(layer: 0, head: 1, position: 0) == 2)           // a position's heads are next to each other
+        #expect(tokenMajor.offset(layer: 0, head: 0, position: 1) == 4)           // then the next position
+        #expect(tokenMajor.offset(layer: 0, head: 1, position: 1) == 6)           // head-major gives 8
+        #expect(tokenMajor.offset(layer: 1, head: 0, position: 0) == 12)
+        var seen = Set<Int>()
+        for layer in 0..<2 { for head in 0..<2 { for position in 0..<3 { for feature in 0..<2 {
+            seen.insert(tokenMajor.offset(layer: layer, head: head, position: position) + feature)
+        } } } }
+        #expect(seen == Set(0..<24))
+        // The order chooses addresses, not size: same elements, same budget, same per-position cost.
+        #expect(tokenMajor.elementCount == headMajor.elementCount)
+        #expect(tokenMajor.budgetBytes == headMajor.budgetBytes)
+        #expect(tokenMajor.bytesPerPosition == headMajor.bytesPerPosition)
+    }
+
+    @Test("both orders hold the same keys and values, only at different addresses (P024, M6)")
+    func layoutOrdersAgree() throws {
+        let headMajor = try Self.layout()
+        let tokenMajor = try KVLayout(layerCount: 2, headCount: 2, headDimension: 2, capacity: 3, style: .tokenMajor)
+        var first = CPUKVCache(layout: headMajor)
+        var second = CPUKVCache(layout: tokenMajor)
+        for position in 0..<3 {
+            let key = (0..<4).map { Float($0 + 10 * position) }
+            let value = (0..<4).map { Float(100 + $0 + 10 * position) }
+            for layer in 0..<2 {
+                try first.append(layer: layer, position: position, key: key, value: value)
+                try second.append(layer: layer, position: position, key: key, value: value)
+            }
+        }
+        for layer in 0..<2 { for head in 0..<2 { for position in 0..<3 {
+            let a = first.layout.offset(layer: layer, head: head, position: position)
+            let b = second.layout.offset(layer: layer, head: head, position: position)
+            #expect(Array(first.keys[a..<a + 2]) == Array(second.keys[b..<b + 2]))
+            #expect(Array(first.values[a..<a + 2]) == Array(second.values[b..<b + 2]))
+        } } }
+        #expect(first.allocatedBytes == second.allocatedBytes)
+    }
+
     @Test("the budget is 2 · L · T · Hkv · dh · 4 bytes, and the allocation equals it exactly")
     func budgetEqualsAllocation() throws {
         let layout = try Self.layout()

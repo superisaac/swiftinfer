@@ -23,6 +23,19 @@ public struct TrafficModel: Sendable {
         weightBytes + kvBytesPerPosition * contextLength
     }
 
+    /// Bytes read from the KV cache by the steps at `positions`: each step reads the keys and values of every visible position,
+    /// `position + 1` of them. This is O(T²) in total for a run of T steps without reuse, and O(T) with it (M6's ablation).
+    public func kvBytesRead(positions: some Sequence<Int>) -> Int {
+        positions.reduce(0) { $0 + kvBytesPerPosition * ($1 + 1) }
+    }
+
+    /// Bytes read from the KV cache by one run that starts from an empty cache and feeds `tokens` tokens one at a time:
+    /// `1 + 2 + ... + tokens` positions. The ablation pays this once for the prompt and again for every generated token.
+    public func kvBytesReadFromScratch(_ tokens: Int) -> Int {
+        guard tokens > 0 else { return 0 }
+        return kvBytesPerPosition * tokens * (tokens + 1) / 2
+    }
+
     init(weights: ModelWeights) {
         let config = weights.config
         var total = 0

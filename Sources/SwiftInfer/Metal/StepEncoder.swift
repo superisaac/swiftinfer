@@ -267,6 +267,8 @@ public final class StepEncoder {
         setCount(layout.capacity, 6)
         setCount(layer, 7)
         setCount(position, 8)
+        setCount(layout.headStride, 9)
+        setCount(layout.positionStride, 10)
         dispatch(kernels.kvAppend, elements: width)
     }
 
@@ -290,6 +292,8 @@ public final class StepEncoder {
         setCount(layer, 8)
         setCount(visible, 9)
         setFloat(Float(1 / Double(layout.headDimension).squareRoot()), 10)         // the scale is worked out in Double, as on the CPU
+        setCount(layout.headStride, 11)
+        setCount(layout.positionStride, 12)
         encoder.setThreadgroupMemoryLength(Self.attentionScoreBytes(visible: visible), index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: queryHeadCount, height: 1, depth: 1),

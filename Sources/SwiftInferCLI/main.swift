@@ -21,7 +21,7 @@ Usage:
                                     the default is an error, because a dropped byte silently changes the prompt.
   swiftinfer tokenize FILE --info   What the tokenizer in FILE contains, including every special token.
   swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K] [--top-p P]
-                      [--seed S] [--ctx N] [--no-parse-special] [--special]
+                      [--seed S] [--ctx N] [--no-kv-cache] [--no-parse-special] [--special]
                                     Continue TEXT with the model in FILE. The generated text goes to standard output and a
                                     report (cache size, prefill and decode speed, why it stopped) to standard error.
                                     --max-tokens N   stop after N new tokens (default 64)
@@ -29,17 +29,28 @@ Usage:
                                     --top-k K, --top-p P   keep only the K likeliest tokens / the likeliest tokens that add up to P
                                     --seed S         makes sampling repeatable (default 0)
                                     --ctx N          context size in tokens (default: the prompt plus --max-tokens)
+                                    --no-kv-cache    recompute the whole prefix at every step (the ablation of plan 7.6)
                                     --no-parse-special   treat <|im_start|> and friends in TEXT as ordinary text
                                     --special        write control tokens into the output
                                     --backend        cpu (the default) is the readable reference; metal runs on the GPU
+  swiftinfer chat FILE [--preset smollm2|olmoe] [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K]
+                      [--top-p P] [--seed S] [--ctx N] [--no-kv-cache]
+                                    A conversation on standard input and output: each line is a user message, the reply goes to
+                                    standard output, and a per-turn report (tokens reused and prefilled) to standard error.
+                                    A blank line is ignored; /exit quits; /reset forgets the conversation and the cache.
+                                    The preset is inferred from the architecture; --preset overrides it.
   swiftinfer check [FILE] [--prompt TEXT] [--tokens N]
                                     Parity of every Metal kernel with its CPU function on random data. With FILE, also the
                                     first N tokens (default 8) of a prompt through both models, every named intermediate
                                     compared in order; a mismatch names the first kernel that is wrong. Exit status 1 on failure.
-  swiftinfer bench FILE [--prompt TEXT] [--tokens N] [--backend metal|cpu] [--ctx N]
+  swiftinfer bench FILE [--prompt TEXT] [--tokens N] [--backend metal|cpu] [--ctx N] [--kv-layout headMajor|tokenMajor]
+                      [--ablation] [--ablation-sizes 64,256,1024]
                                     How fast the model decodes: the prompt, then N greedy tokens (default 128), run twice.
                                     Every figure is labeled measured or modeled; the Metal run is also compared with the CPU
                                     model on the first prompt tokens. Use a release build for numbers you want to quote.
+                                    --kv-layout compares the two KV cache orders (plan P024).
+                                    --ablation prints one cached step against one full recompute at each size instead,
+                                    the O(T) versus O(T²) table (M6, plan 7.6).
   swiftinfer metal-info [--quick]   GPU limits, runtime shader compile, memory bandwidth, dispatch cost
   swiftinfer shader-source          The Metal source exactly as the library compiles it (used by scripts/check-shaders.sh).
   swiftinfer help                   Show this text
@@ -167,6 +178,7 @@ case "generate":
     var contextLength: Int?
     var parseSpecial = true
     var renderSpecial = false
+    var usesCache = true
     while let argument = reader.next() {
         switch argument {
         case "--prompt": prompt = reader.value(for: argument)
@@ -187,6 +199,7 @@ case "generate":
                 fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
             }
             backend = kind
+        case "--no-kv-cache": usesCache = false
         case "--no-parse-special": parseSpecial = false
         case "--special": renderSpecial = true
         case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for generate. Run 'swiftinfer help'.")
@@ -204,6 +217,7 @@ case "generate":
     options.contextLength = contextLength
     options.parseSpecial = parseSpecial
     options.renderSpecial = renderSpecial
+    options.usesCache = usesCache
     do {
         // The text is written as it is produced, so a long generation shows its progress.
         let report = try runGenerate(path: path, options: options) { text in
@@ -211,6 +225,53 @@ case "generate":
         }
         if isatty(STDOUT_FILENO) != 0 { FileHandle.standardOutput.write(Data("\n".utf8)) }
         FileHandle.standardError.write(Data(report.utf8))
+    } catch {
+        fail("\(error)")
+    }
+
+case "chat":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var path: String?
+    var options = ChatOptions()
+    while let argument = reader.next() {
+        switch argument {
+        case "--preset":
+            let name = reader.value(for: argument)
+            guard let preset = ChatPreset(rawValue: name) else {
+                fail("--preset must be one of \(ChatPreset.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.preset = preset
+        case "--max-tokens": options.maxTokens = reader.integer(for: argument)
+        case "--temp": options.sampling.temperature = reader.number(for: argument)
+        case "--top-k":
+            let value = reader.integer(for: argument)
+            options.sampling.topK = value == 0 ? nil : value
+        case "--top-p": options.sampling.topP = reader.number(for: argument)
+        case "--seed":
+            let text = reader.value(for: argument)
+            guard let seed = UInt64(text) else { fail("--seed needs a non-negative whole number, but got '\(text)'.") }
+            options.sampling.seed = seed
+        case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--no-kv-cache": options.usesCache = false
+        case "--backend":
+            let name = reader.value(for: argument)
+            guard let kind = BackendKind(rawValue: name) else {
+                fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.backend = kind
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for chat. Run 'swiftinfer help'.")
+        default:
+            if path != nil { fail("chat takes one file, but got '\(path!)' and '\(argument)'.") }
+            path = argument
+        }
+    }
+    guard let path else { fail("chat needs a GGUF file: swiftinfer chat FILE") }
+    do {
+        _ = try runChat(
+            path: path, options: options,
+            readLine: { readLine(strippingNewline: true) },
+            emit: { FileHandle.standardOutput.write(Data($0.utf8)) },
+            report: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) })
     } catch {
         fail("\(error)")
     }
@@ -243,17 +304,42 @@ case "bench":
     var reader = ArgumentReader(Array(arguments.dropFirst()))
     var path: String?
     var options = BenchOptions()
+    var ablation = AblationOptions()
+    var runAblationReport = false
     while let argument = reader.next() {
         switch argument {
-        case "--prompt": options.prompt = reader.value(for: argument)
-        case "--tokens": options.decodeTokens = reader.integer(for: argument)
+        case "--prompt":
+            let value = reader.value(for: argument)
+            options.prompt = value
+            ablation.prompt = value
+        case "--tokens":
+            let value = reader.integer(for: argument)
+            options.decodeTokens = value
+            ablation.sizes = [value]
         case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--kv-layout":
+            let name = reader.value(for: argument)
+            guard let style = KVLayoutStyle(rawValue: name) else {
+                fail("--kv-layout must be one of \(KVLayoutStyle.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.layoutStyle = style
+            ablation.layoutStyle = style
+        case "--ablation": runAblationReport = true
+        case "--ablation-sizes":
+            let text = reader.value(for: argument)
+            let sizes = text.split(separator: ",").map { Int($0) ?? -1 }
+            guard sizes.allSatisfy({ $0 >= 1 }) else {
+                fail("--ablation-sizes wants whole numbers separated by commas, but got '\(text)'.")
+            }
+            ablation.sizes = sizes
+            runAblationReport = true
         case "--backend":
             let name = reader.value(for: argument)
             guard let kind = BackendKind(rawValue: name) else {
                 fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
             }
             options.backend = kind
+            ablation.backend = kind
         case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for bench. Run 'swiftinfer help'.")
         default:
             if path != nil { fail("bench takes one file, but got '\(path!)' and '\(argument)'.") }
@@ -262,7 +348,7 @@ case "bench":
     }
     guard let path else { fail("bench needs a GGUF file: swiftinfer bench FILE") }
     do {
-        print(try runBench(path: path, options: options), terminator: "")
+        print(try runAblationReport ? runAblation(path: path, options: ablation) : runBench(path: path, options: options), terminator: "")
     } catch {
         fail("\(error)")
     }

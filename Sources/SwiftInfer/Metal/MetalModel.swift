@@ -54,7 +54,8 @@ public final class MetalModel: DecoderBackend {
 
     /// - Parameter capacity: how many positions the cache reserves. At most `StepEncoder.maximumContext`.
     /// - Parameter context: an existing GPU context to share. nil: a new one is made.
-    public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil) throws {
+    /// - Parameter layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
+    public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor) throws {
         let config = weights.config
         guard capacity <= StepEncoder.maximumContext else {
             throw MetalError.unsupported(
@@ -92,7 +93,8 @@ public final class MetalModel: DecoderBackend {
         self.weightBufferSeconds = Double(storeEnd - storeStart) / 1e9
         self.cache = try MetalKVCache(
             layout: try KVLayout(
-                layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension, capacity: capacity),
+                layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension,
+                capacity: capacity, style: layoutStyle),
             context: context)
         self.scratch = try ScratchBuffers(plan: ScratchPlan(config: config, vocabulary: weights.vocabularySize), context: context)
         self.embedding = try bound(weights.tokenEmbedding)

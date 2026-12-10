@@ -226,14 +226,73 @@ struct GenerationSessionTests {
 
     // MARK: Reuse and randomness
 
-    @Test("a session can run again: every request starts from an empty cache and gives the same greedy result")
+    @Test("a session can run again: a one-token prompt is never reused, so the result is the same greedy one")
     func reuse() throws {
         var session = try Self.session(successors: [72: 105, 105: 33, 33: Self.eos])
         let first = try session.generate(GenerationRequest(promptTokens: [72], maxNewTokens: 10))
         let second = try session.generate(GenerationRequest(promptTokens: [72], maxNewTokens: 10))
         #expect(first.tokens == second.tokens && first.text == second.text && first.finishReason == second.finishReason)
+        #expect(first.cachedTokens == 0 && second.cachedTokens == 0, "a one-token prompt has no prefix it may keep whole")
         #expect(session.backend.truncations == [0, 0])
         #expect(session.backend.fedPositions == [0, 1, 2, 0, 1, 2], "the second request starts again at position 0")
+    }
+
+    @Test("prefix reuse keeps the longest common prefix but never the whole prompt, and runs only what follows it")
+    func prefixReuse() throws {
+        var session = try Self.session(successors: [65: 66, 66: 67])
+        let cold = try session.prefill([65, 66, 67])
+        #expect(cold.reused == 0 && session.cachedTokenIDs == [65, 66, 67])
+        // The same prompt again: the last token is run again, because its logits are what the next step samples from.
+        let warm = try session.prefill([65, 66, 67])
+        #expect(warm.reused == 2 && warm.logits == cold.logits)
+        // An extension runs only the new token.
+        let extended = try session.prefill([65, 66, 67, 68])
+        #expect(extended.reused == 3)
+        #expect(session.backend.fedTokens == [65, 66, 67, 67, 68])
+        #expect(session.backend.fedPositions == [0, 1, 2, 2, 3])
+        #expect(session.backend.truncations == [0, 2, 3])
+    }
+
+    @Test("a common prefix is compared by token ID, not by text, and a shorter prompt cuts the cache back to it")
+    func prefixReuseShorterPrompt() throws {
+        var session = try Self.session(successors: [65: 66])
+        _ = try session.prefill([65, 66, 67])
+        let shorter = try session.prefill([65, 66])
+        #expect(shorter.reused == 1)
+        #expect(session.backend.fedTokens == [65, 66, 67, 66])
+        #expect(session.cachedTokenIDs == [65, 66] && session.backend.cachedLength == 2)
+        // No overlap at the first token empties the cache.
+        let different = try session.prefill([70, 71])
+        #expect(different.reused == 0 && session.cachedTokenIDs == [70, 71])
+        #expect(GenerationSession<ScriptedBackend>.commonPrefixLength([1, 2, 3], [1, 2, 4]) == 2)
+        #expect(GenerationSession<ScriptedBackend>.commonPrefixLength([], [1]) == 0)
+    }
+
+    @Test("a repeated multi-token request prefills only its last prompt token, and gives the same greedy result")
+    func repeatedRequestReuses() throws {
+        var session = try Self.session(successors: [65: 66, 66: 67])
+        let first = try session.generate(GenerationRequest(promptTokens: [65, 66, 67], maxNewTokens: 0))
+        let second = try session.generate(GenerationRequest(promptTokens: [65, 66, 67], maxNewTokens: 0))
+        #expect(first.cachedTokens == 0 && second.cachedTokens == 2)
+        #expect(session.backend.fedTokens == [65, 66, 67, 67], "only the last prompt token ran the second time")
+        #expect(session.backend.fedPositions == [0, 1, 2, 2])
+    }
+
+    @Test("with the cache off the ablation recomputes the whole prefix each step and still selects the same tokens")
+    func noCacheAblation() throws {
+        let successors: [Int: Int] = [65: 66, 66: 67, 67: 68, 68: 65]
+        var cached = try Self.session(successors: successors)
+        var uncached = try Self.session(successors: successors)
+        let prompt = [65, 66, 67]
+        let first = try cached.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 4))
+        let second = try uncached.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 4, usesCache: false))
+        #expect(first.tokens == second.tokens, "the cache changes the cost, not the answer")
+        #expect(first.cachedTokens == 0 && second.cachedTokens == 0)
+        #expect(second.finishReason == first.finishReason)
+        // Cached: the prompt and each fed-back token once. Without: the prompt, then 4, 5 and 6 tokens for the three fed steps.
+        #expect(cached.backend.fedTokens.count == 3 + 3)
+        #expect(uncached.backend.fedTokens.count == 3 + 4 + 5 + 6)
+        #expect(uncached.backend.fedPositions == [0, 1, 2] + [0, 1, 2, 3] + [0, 1, 2, 3, 4] + [0, 1, 2, 3, 4, 5])
     }
 
     @Test("with a seed the same tokens come out every time, and another seed gives others")
@@ -287,6 +346,19 @@ struct GenerationSessionTests {
         // and all but the last when the limit stopped it.
         let fedBack = result.finishReason == .eos ? result.tokens.count : max(result.tokens.count - 1, 0)
         #expect(session.backend.cachedLength == prompt.count + fedBack)
+    }
+
+    @Test("on a real tiny model a warm prefill gives a cold one's logits bit for bit: the reused KV is what a cold run computes")
+    func warmPrefillMatchesCold() throws {
+        let model = TinyModel(TinyModelSpec(vocabulary: 266, seed: 6, includeToyTokenizer: true))
+        let file = try model.file()
+        var session = try GenerationSession(
+            backend: try CPUModel(weights: try ModelWeights(file: file), capacity: 16), tokenizer: try Tokenizer(file: file))
+        let tokens = [72, 105, 33, 65, 66]
+        let cold = try session.prefill(tokens)
+        let warm = try session.prefill(tokens)
+        #expect(warm.reused == tokens.count - 1, "never the whole prompt")
+        #expect(warm.logits == cold.logits)
     }
 
     @Test("top-k 1 at any temperature is greedy decoding: the one candidate always wins, though the draw is still taken")

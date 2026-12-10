@@ -1,0 +1,317 @@
+{
+  "generator": "scripts/gen-chat-goldens.py",
+  "jinja2": "3.1.6",
+  "rendering": "jinja2 Environment(trim_blocks=True, lstrip_blocks=True), add_generation_prompt=True",
+  "models": {
+    "smollm2": {
+      "file": "SmolLM2-135M-Instruct-Q8_0.gguf",
+      "preset": "smollm2",
+      "template_sha256": "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788",
+      "bos_token": "<|im_start|>",
+      "eos_token": "<|im_end|>",
+      "conversations": [
+        {
+          "name": "one user message",
+          "messages": [
+            {
+              "role": "user",
+              "content": "Name a primary color."
+            }
+          ],
+          "prompt": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nName a primary color.<|im_end|>\n<|im_start|>assistant\n",
+          "ids": [
+            1,
+            9690,
+            198,
+            2683,
+            359,
+            253,
+            5356,
+            5646,
+            11173,
+            3365,
+            3511,
+            308,
+            34519,
+            28,
+            7018,
+            411,
+            407,
+            19712,
+            8182,
+            2,
+            198,
+            1,
+            4093,
+            198,
+            5820,
+            253,
+            3003,
+            2380,
+            30,
+            2,
+            198,
+            1,
+            520,
+            9531,
+            198
+          ]
+        },
+        {
+          "name": "system and user",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Answer in one short sentence."
+            },
+            {
+              "role": "user",
+              "content": "Name a primary color."
+            }
+          ],
+          "prompt": "<|im_start|>system\nAnswer in one short sentence.<|im_end|>\n<|im_start|>user\nName a primary color.<|im_end|>\n<|im_start|>assistant\n",
+          "ids": [
+            1,
+            9690,
+            198,
+            21350,
+            281,
+            582,
+            1890,
+            6330,
+            30,
+            2,
+            198,
+            1,
+            4093,
+            198,
+            5820,
+            253,
+            3003,
+            2380,
+            30,
+            2,
+            198,
+            1,
+            520,
+            9531,
+            198
+          ]
+        },
+        {
+          "name": "system, user, assistant, user",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Be terse."
+            },
+            {
+              "role": "user",
+              "content": "Hello"
+            },
+            {
+              "role": "assistant",
+              "content": "Hi."
+            },
+            {
+              "role": "user",
+              "content": "How are you?"
+            }
+          ],
+          "prompt": "<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHi.<|im_end|>\n<|im_start|>user\nHow are you?<|im_end|>\n<|im_start|>assistant\n",
+          "ids": [
+            1,
+            9690,
+            198,
+            6077,
+            1733,
+            313,
+            30,
+            2,
+            198,
+            1,
+            4093,
+            198,
+            19556,
+            2,
+            198,
+            1,
+            520,
+            9531,
+            198,
+            26843,
+            30,
+            2,
+            198,
+            1,
+            4093,
+            198,
+            2020,
+            359,
+            346,
+            47,
+            2,
+            198,
+            1,
+            520,
+            9531,
+            198
+          ]
+        }
+      ]
+    },
+    "olmoe": {
+      "file": "olmoe-1b-7b-0924-instruct-q8_0.gguf",
+      "preset": "olmoe",
+      "template_sha256": "1ca918f1bbf9c4d4de517e7fc5d1fa80ce0be74fb8df8a66b74d931a6b8bdf0a",
+      "bos_token": "<|endoftext|>",
+      "eos_token": "<|endoftext|>",
+      "conversations": [
+        {
+          "name": "one user message",
+          "messages": [
+            {
+              "role": "user",
+              "content": "Name a primary color."
+            }
+          ],
+          "prompt": "<|endoftext|><|user|>\nName a primary color.\n<|assistant|>\n",
+          "ids": [
+            50279,
+            29,
+            93,
+            4537,
+            49651,
+            187,
+            2402,
+            247,
+            3625,
+            3295,
+            15,
+            187,
+            29,
+            93,
+            515,
+            5567,
+            49651,
+            187
+          ]
+        },
+        {
+          "name": "system and user",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Answer in one short sentence."
+            },
+            {
+              "role": "user",
+              "content": "Name a primary color."
+            }
+          ],
+          "prompt": "<|endoftext|><|system|>\nAnswer in one short sentence.\n<|user|>\nName a primary color.\n<|assistant|>\n",
+          "ids": [
+            50279,
+            29,
+            93,
+            10394,
+            49651,
+            187,
+            32869,
+            275,
+            581,
+            2159,
+            6197,
+            15,
+            187,
+            29,
+            93,
+            4537,
+            49651,
+            187,
+            2402,
+            247,
+            3625,
+            3295,
+            15,
+            187,
+            29,
+            93,
+            515,
+            5567,
+            49651,
+            187
+          ]
+        },
+        {
+          "name": "system, user, assistant, user",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Be terse."
+            },
+            {
+              "role": "user",
+              "content": "Hello"
+            },
+            {
+              "role": "assistant",
+              "content": "Hi."
+            },
+            {
+              "role": "user",
+              "content": "How are you?"
+            }
+          ],
+          "prompt": "<|endoftext|><|system|>\nBe terse.\n<|user|>\nHello\n<|assistant|>\nHi.<|endoftext|>\n<|user|>\nHow are you?\n<|assistant|>\n",
+          "ids": [
+            50279,
+            29,
+            93,
+            10394,
+            49651,
+            187,
+            4678,
+            4109,
+            339,
+            15,
+            187,
+            29,
+            93,
+            4537,
+            49651,
+            187,
+            12092,
+            187,
+            29,
+            93,
+            515,
+            5567,
+            49651,
+            187,
+            12764,
+            15,
+            50279,
+            187,
+            29,
+            93,
+            4537,
+            49651,
+            187,
+            2347,
+            403,
+            368,
+            32,
+            187,
+            29,
+            93,
+            515,
+            5567,
+            49651,
+            187
+          ]
+        }
+      ]
+    }
+  }
+}

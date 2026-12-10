@@ -23,11 +23,14 @@ public struct CPUModel: DecoderBackend {
     public let weights: ModelWeights
     public private(set) var cache: CPUKVCache
 
-    /// - Parameter capacity: how many positions the cache reserves. Allocated once, here.
-    public init(weights: ModelWeights, capacity: Int) throws {
+    /// - Parameters:
+    ///   - capacity: how many positions the cache reserves. Allocated once, here.
+    ///   - layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
+    public init(weights: ModelWeights, capacity: Int, layoutStyle: KVLayoutStyle = .headMajor) throws {
         let config = weights.config
         cache = CPUKVCache(layout: try KVLayout(
-            layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension, capacity: capacity))
+            layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension,
+            capacity: capacity, style: layoutStyle))
         self.weights = weights
     }
 

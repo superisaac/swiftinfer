@@ -186,9 +186,10 @@ public struct KernelParity {
 
     /// `kv_append`: one position of one layer written into a cache that is otherwise full of a marker value. Both stores are
     /// compared whole, so a write to the wrong slot, the wrong layer or the wrong store shows as a difference.
-    public func kvAppend(layers: Int, heads: Int, headDimension: Int, capacity: Int, layer: Int, position: Int, seed: UInt64 = 1) throws -> ParityResult {
+    public func kvAppend(layers: Int, heads: Int, headDimension: Int, capacity: Int, layer: Int, position: Int,
+                         style: KVLayoutStyle = .headMajor, seed: UInt64 = 1) throws -> ParityResult {
         var random = ParityRandom(seed: seed)
-        let layout = try KVLayout(layerCount: layers, headCount: heads, headDimension: headDimension, capacity: capacity)
+        let layout = try KVLayout(layerCount: layers, headCount: heads, headDimension: headDimension, capacity: capacity, style: style)
         let cache = try MetalKVCache(layout: layout, context: context)
         let marker: Float = -7.5
         cache.keys.write([Float](repeating: marker, count: layout.elementCount))
@@ -216,10 +217,11 @@ public struct KernelParity {
     /// `attention_decode`: one query over `visible` cached positions. Every layer holds random keys and values, and the
     /// positions of the GPU cache past `visible` hold huge values, so reading beyond the visible ones changes the answer.
     public func attention(
-        layers: Int, kvHeads: Int, queryHeads: Int, headDimension: Int, capacity: Int, layer: Int, visible: Int, seed: UInt64 = 1
+        layers: Int, kvHeads: Int, queryHeads: Int, headDimension: Int, capacity: Int, layer: Int, visible: Int,
+        style: KVLayoutStyle = .headMajor, seed: UInt64 = 1
     ) throws -> ParityResult {
         var random = ParityRandom(seed: seed)
-        let layout = try KVLayout(layerCount: layers, headCount: kvHeads, headDimension: headDimension, capacity: capacity)
+        let layout = try KVLayout(layerCount: layers, headCount: kvHeads, headDimension: headDimension, capacity: capacity, style: style)
         var oracle = CPUKVCache(layout: layout)
         for layerIndex in 0..<layers {
             for position in 0..<visible {
