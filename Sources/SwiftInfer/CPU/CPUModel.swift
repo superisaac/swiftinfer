@@ -1,0 +1,92 @@
+// CPUModel: the readable reference implementation of one decode step of a dense decoder. It is the oracle that the Metal model
+// of M5 is measured against, so it favors clarity and accuracy over speed.
+//
+// Course: P035 (the decoder block), P040 (one token through all layers), P013 (embedding and the unembedding head),
+// P022 and P023 (the cache and append-then-attend). Plan sections 7.5 and 6.2.
+//
+// One token goes through this, with `x` the residual stream (P035: pre-norm, and neither norm follows its residual add):
+//
+//     x = embedding row of the token
+//     for each layer:
+//         n = RMSNorm(x, attn_norm)
+//         q, k, v = Wq n, Wk n, Wv n
+//         q, k = RoPE(q), RoPE(k)                     at this token's position
+//         append k and v to the cache, then a = attention(q, cache)
+//         x = x + Wo a
+//         n = RMSNorm(x, ffn_norm)
+//         x = x + Wdown (silu(Wgate n) * (Wup n))
+//     logits = Woutput RMSNorm(x, output_norm)        Woutput is the embedding itself when the head is tied (C9)
+//
+// The prompt is run through the same step, one token at a time (plan D6), which is also how the cache gets filled.
+
+public struct CPUModel: DecoderBackend {
+    public let weights: ModelWeights
+    public private(set) var cache: CPUKVCache
+
+    /// - Parameter capacity: how many positions the cache reserves. Allocated once, here.
+    public init(weights: ModelWeights, capacity: Int) throws {
+        let config = weights.config
+        cache = CPUKVCache(layout: try KVLayout(
+            layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension, capacity: capacity))
+        self.weights = weights
+    }
+
+    public var vocabularySize: Int { weights.vocabularySize }
+    public var capacity: Int { cache.layout.capacity }
+    public var cachedLength: Int { cache.length }
+
+    public mutating func truncateCache(to length: Int) throws {
+        try cache.truncate(to: length)
+    }
+
+    public mutating func step(token: Int, position: Int) throws -> [Float] {
+        let config = weights.config
+        let file = weights.file
+
+        // Everything that can be checked is checked before the cache is touched.
+        guard (0..<vocabularySize).contains(token) else {
+            throw ModelError.invalidToken(token, vocabularySize: vocabularySize)
+        }
+        guard position == cache.length else {
+            throw KVCacheError.positionNotSequential(layer: 0, expected: cache.length, got: position)
+        }
+        guard position < cache.layout.capacity else {
+            throw KVCacheError.capacityExceeded(position: position, capacity: cache.layout.capacity)
+        }
+
+        let startLength = cache.length
+        do {
+            var residual = try file.dequantizeRow(token, of: weights.tokenEmbedding)
+            let angles = RopeAngles(
+                position: position, rotatedFeatures: config.ropeDimensionCount, base: config.ropeFrequencyBase)
+
+            for (index, layer) in weights.layers.enumerated() {
+                // Attention
+                let attentionInput = cpuRMSNorm(residual, weight: layer.attentionNorm, epsilon: config.rmsEpsilon)
+                var query = try cpuGEMV(layer.query, in: file, x: attentionInput)
+                var key = try cpuGEMV(layer.key, in: file, x: attentionInput)
+                let value = try cpuGEMV(layer.value, in: file, x: attentionInput)
+                cpuRope(&query, angles: angles, headCount: config.headCount, headDimension: config.headDimension, style: config.spec.ropeStyle)
+                cpuRope(&key, angles: angles, headCount: config.headCountKV, headDimension: config.headDimension, style: config.spec.ropeStyle)
+                try cache.append(layer: index, position: position, key: key, value: value)
+                let attended = cpuAttention(
+                    query: query, cache: cache, layer: index, visible: position + 1, queryHeadCount: config.headCount)
+                residual = cpuAdd(residual, try cpuGEMV(layer.output, in: file, x: attended))
+
+                // Feed-forward
+                let feedForwardInput = cpuRMSNorm(residual, weight: layer.feedForwardNorm, epsilon: config.rmsEpsilon)
+                let gate = try cpuGEMV(layer.gate, in: file, x: feedForwardInput)
+                let up = try cpuGEMV(layer.up, in: file, x: feedForwardInput)
+                residual = cpuAdd(residual, try cpuGEMV(layer.down, in: file, x: cpuSwiGLU(gate: gate, up: up)))
+            }
+
+            let finalInput = cpuRMSNorm(residual, weight: weights.outputNorm, epsilon: config.rmsEpsilon)
+            return try cpuGEMV(weights.outputProjection, in: file, x: finalInput)
+        } catch {
+            // A failure half way leaves the layers that had run one position ahead. Cutting back to the length the step
+            // started with repairs that, and cannot fail: the length is at most what every layer holds.
+            try? cache.truncate(to: startLength)
+            throw error
+        }
+    }
+}

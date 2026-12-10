@@ -37,10 +37,62 @@ enum LlamaTokenize {
     static let hint: Comment = "llama-tokenize is not installed (brew install llama.cpp), so the oracle tests are skipped"
     static let exhaustiveHint: Comment = "the exhaustive sweeps take minutes; run them with SWIFTINFER_EXHAUSTIVE=1"
 
+    /// A launch that ended on a signal and not on an exit code. It happens now and then, and the tokenizer is not the cause:
+    /// `llama-tokenize` starts llama.cpp's Metal backend even to tokenize a text (`--device none` does not prevent it), which
+    /// compiles a shader library through Apple's on-disk compiler cache, and every Metal process of the user shares that cache.
+    /// When two processes meet it while it is being rewritten, one dies of SIGBUS ("FS pagein error: 22" inside
+    /// `MTLCompilerFSCache`; the crash reports in ~/Library/Logs/DiagnosticReports show it: two reports 6 ms apart on
+    /// 2026-12-10, in a full run where both live-oracle tests started at once, and three on 2026-12-09, during M3).
+    /// Two defences: the first launch of a test run goes alone, and a launch that crashed is made again.
+    struct Crash: Error, CustomStringConvertible {
+        let signal: Int32
+        let inputBytes: Int
+        var description: String {
+            "llama-tokenize was killed by signal \(signal) (\(inputBytes) input bytes; 10 is SIGBUS, see LlamaTokenize.Crash)"
+        }
+    }
+
+    /// Runs `body`, and again if it ended in a `Crash`, up to `attempts` times in all, with a longer pause each time. Any other
+    /// error is thrown at once: a tokenizer that exits with a status is a failure, not bad luck.
+    static func retryingCrashes<Result>(attempts: Int = 3, pause: TimeInterval = 0.3, _ body: () throws -> Result) throws -> Result {
+        var attempt = 1
+        while true {
+            do {
+                return try body()
+            } catch is Crash where attempt < attempts {
+                Thread.sleep(forTimeInterval: pause * Double(attempt))
+                attempt += 1
+            }
+        }
+    }
+
+    /// Lets one caller run a piece of work first and makes every other caller wait until it is done.
+    private final class FirstLaunch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+
+        func once(_ body: () -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !done else { return }
+            done = true
+            body()
+        }
+    }
+
+    private static let firstLaunch = FirstLaunch()
+
     /// The IDs `llama-tokenize` prints for exactly these bytes: no escape processing, no BOS.
     static func ids(model: URL, input: [UInt8], parseSpecial: Bool = true) throws -> [Int] {
         guard let executable else { throw Failure(description: "llama-tokenize is not installed") }
-        return try TestFiles.withTemporaryDirectory { directory in
+        // The very first launch of the run goes alone, so that a cold shader cache is filled by one process (see `Crash`).
+        firstLaunch.once { _ = try? launch(executable, model: model, input: Array("warm up".utf8), parseSpecial: true) }
+        return try retryingCrashes { try launch(executable, model: model, input: input, parseSpecial: parseSpecial) }
+    }
+
+    /// One run of the binary.
+    private static func launch(_ executable: URL, model: URL, input: [UInt8], parseSpecial: Bool) throws -> [Int] {
+        try TestFiles.withTemporaryDirectory { directory in
             let inputURL = directory.appendingPathComponent("input.txt")
             let outputURL = directory.appendingPathComponent("output.txt")
             try Data(input).write(to: inputURL)
@@ -61,6 +113,8 @@ enum LlamaTokenize {
             try process.run()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
+                // For a process that a signal ended, `terminationStatus` holds the signal's number.
+                if process.terminationReason == .uncaughtSignal { throw Crash(signal: process.terminationStatus, inputBytes: input.count) }
                 throw Failure(description: "llama-tokenize exited with status \(process.terminationStatus) (\(input.count) input bytes)")
             }
             return try parseList(String(decoding: try Data(contentsOf: outputURL), as: UTF8.self))

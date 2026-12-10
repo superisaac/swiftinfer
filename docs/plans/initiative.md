@@ -24,7 +24,7 @@
 - [x] **M1** GGUF reader and `inspect`
 - [x] **M2** Tensor formats and CPU dequantization
 - [x] **M3** Tokenizer
-- [ ] **M4** Dense model on CPU: KV cache, sampling, `generate`
+- [x] **M4** Dense model on CPU: KV cache, sampling, `generate`
 - [ ] **M5** Metal dense backend
 - [ ] **M6** KV-cache hardening, ablation, and `chat`
 - [ ] **M7** MoE on CPU
@@ -149,9 +149,12 @@ llama.cpp 1.1.1 (Homebrew; build 12977, commit `1579b02545274244eb159d204218d8df
 
 | Fact | Result |
 | --- | --- |
-| Binaries | `/opt/homebrew/bin` holds `llama-tokenize`, `llama-cli`, `llama-completion`, `llama-eval-callback`, `llama-perplexity`, `llama-server`, `llama-gguf`, `llama-bench` and about 30 more. M3 uses only `llama-tokenize`. `llama-eval-callback` (a candidate oracle for layer 5), `llama-cli` and `llama-server` (layer 10c) are present but have not been run yet. |
+| Binaries | `/opt/homebrew/bin` holds `llama-tokenize`, `llama-cli`, `llama-completion`, `llama-eval-callback`, `llama-perplexity`, `llama-server`, `llama-gguf`, `llama-bench`, `llama-debug` and about 30 more. M3 used only `llama-tokenize`; M4 added `llama-server` and `llama-debug` (below). `llama-eval-callback` (a candidate oracle for layer 5) and `llama-cli` are present but have not been run yet; `llama-server` is also the reference for layer 10c. |
 | Tokenizer invocation | `llama-tokenize -m MODEL --stdin --no-escape --ids --log-disable --no-bos [--no-parse-special]` prints a list such as `[19556]`; one call takes about 0.13 s. `--stdin` passes every byte through, a NUL byte included (SmolLM2: `a`, NUL, `b` gives `[81, 190, 82]`). |
 | Source | The C++ source of that commit (`llama-vocab.cpp`, `unicode.cpp`, `src/unicode-data.cpp`) was **read as text** to get the tokenizer rules (7.3). Only the installed binaries were run. |
+| Generation oracle (M4) | `scripts/gen-generation-goldens.py` drives three tools: `llama-tokenize` for the prompt IDs, `llama-debug --save-logits` for the raw logits at the last prompt position, and `llama-server` (endpoint `/completion`, the prompt given as token IDs, so that no tokenizer is involved) for a greedy continuation with the five largest log-probabilities at every step. The reference run is the CPU backend with an F32 KV cache and no flash attention (`-ngl 0 -ctk f32 -ctv f32 -fa off`), the configuration closest to this engine. The server's log-probabilities and the debug tool's logits differ by a per-position normalizer, so the tests compare **gaps** between candidates, never one number against the other. |
+| **Noise floor** (M4) | llama.cpp does not agree with itself. Against the reference run, an F16 KV cache and the Metal backend move the logits at the last prompt position by up to **1.07** (largest difference over the whole vocabulary: 0.80 and 1.07 for the first prompt, 0.92 and 0.79 for the second, 0.76 and 0.58 for the third; means 0.14 to 0.37). Its CPU path also rounds the activations to Q8_0 (C11), which this engine does not do. A comparison with llama.cpp can therefore not be tighter than about one logit, and the tolerances in `GenerationGoldenTests` are set against these measurements (R3). |
+| `llama-tokenize` can die with SIGBUS (M4) | It initializes ggml's Metal backend even to tokenize, and `--device none` does not prevent that (the Metal framework is loaded either way). The shader compile goes through Apple's shared on-disk compiler cache, and when two launches overlap, a reader can be killed (`MTLCompilerFSCache::getElementImpl`, "FS pagein error: 22 Invalid argument"; exit status 10, which is SIGBUS on macOS). Five crash reports exist, three from M3 and two from one overlapping pair of launches in M4. The cache is shared by every Metal application of the user and was **not** cleared to reproduce the crash. The test support now makes the first launch alone and retries a death by signal up to three times, and nothing else. |
 
 ### 4.2 Real GGUF headers `[header]`
 
@@ -285,19 +288,20 @@ swiftinfer/
 │   ├── fetch-models.sh          # pinned URLs; size and sha256 verification; `headers` mode for the OLMoE files
 │   ├── gen-tokenizer-goldens.py # M3, dev-only: llama-tokenize's IDs for the golden texts, as JSON (the tests need no Python)
 │   ├── gen-unicode-class-fixture.py  # M3, dev-only: llama.cpp's letter and number table, from its unicode-data.cpp
+│   ├── gen-generation-goldens.py # M4, dev-only: llama.cpp's prompt IDs, last-position logits and greedy continuations, as JSON
 │   └── sdk-smoke/               # M11+: optional dev-only Python client check, not part of the product
 ├── Sources/
 │   ├── SwiftInfer/               # ONE library target; one folder per concept
 │   │   ├── GGUF/                 # MappedFile, ByteReader, GGUFFile, GGUFValue, TensorInfo, GGUFError, GGUFInspect
 │   │   ├── Formats/              # GGMLType, block layouts, CPU dequantization, F16/BF16
 │   │   ├── Tokenizer/            # Tokenizer, Vocabulary, ByteUnicodeMap, PreTokenizer, SpecialTokenSplitter, BytePairEncoder, Detokenizer, TokenizerReport, TokenizerError; ChatPreset (M6)
-│   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights, LayerWeights
-│   │   ├── CPU/                  # CPUModel (the oracle), CPUKernels
-│   │   ├── KV/                   # KVLayout, CPUKVCache, MetalKVCache
+│   │   ├── Model/                # ModelConfig, ArchSpec, ModelWeights (with LayerWeights), ModelError
+│   │   ├── CPU/                  # CPUModel (the oracle), CPUKernels, CPUAttention, CPUGEMV
+│   │   ├── KV/                   # KVLayout, CPUKVCache (M4); MetalKVCache (M5)
 │   │   ├── Metal/                # MetalContext, MetalProbe, BufferViews, WeightStore, ScratchPlan, MetalModel (Swift only)
 │   │   ├── Shaders/              # *.metal as plain-text resources, compiled at runtime
 │   │   ├── Sampling/             # Sampler, SeededGenerator
-│   │   ├── Session/              # DecoderBackend, GenerationSession, Captures, Report
+│   │   ├── Session/              # DecoderBackend, GenerationSession, GenerateReport (`runGenerate`); Captures, Report (M5)
 │   │   ├── Support/              # small text helpers shared by the reports (number formatting)
 │   │   └── Server/               # M11+: sockets, HTTP/1.1, SSE, OpenAI wire types, router, EngineHost
 │   └── SwiftInferCLI/            # executable target; product name `swiftinfer`
@@ -317,7 +321,8 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [.executable(name: "swiftinfer", targets: ["SwiftInferCLI"])],
     targets: [
-        .target(name: "SwiftInfer", resources: [.copy("Shaders")]),   // .copy: SwiftPM never invokes the offline Metal compiler; the folder holds only .metal files
+        .target(name: "SwiftInfer", resources: [.copy("Shaders")],    // .copy: SwiftPM never invokes the offline Metal compiler; the folder holds only .metal files
+                swiftSettings: [.unsafeFlags(["-O"], .when(configuration: .debug))]),   // added in M4: see D17
         .executableTarget(name: "SwiftInferCLI", dependencies: ["SwiftInfer"]),
         .testTarget(name: "SwiftInferTests", dependencies: ["SwiftInfer"]),
     ]
@@ -381,6 +386,8 @@ flowchart TD
 | D13 | **One engine, one request at a time.** All engine access goes through `EngineHost`, which holds one lock; other requests wait. The KV cache keeps the last request's tokens for prefix reuse. | Matches the single KV cache and batch size 1 (section 2). Concurrency lives in one small place. | Batching or per-request caches (not planned). |
 | D14 | **Unsupported means rejected.** A parameter that would change the output and that we cannot honor gets an HTTP 400 naming it. Parameters that cannot change the output (for example `user`, `store`, `metadata`) are accepted and ignored. Unknown fields are ignored. | Clients learn at once; no silent wrong answers; new SDK fields do not break us. | Ignoring everything (common in local servers) or rejecting unknown fields (breaks SDK upgrades). |
 | D15 | **Two supported toolchains.** Xcode with the Metal Toolchain is the development default. The Command Line Tools stay the supported minimum. Before each milestone commit the full suite runs on both: `scripts/test.sh` on the active toolchain, then `DEVELOPER_DIR=/Library/Developer/CommandLineTools scripts/test.sh --scratch-path <a directory outside the repo>`. A step that needs an Xcode-only tool (the shader lint, `xctrace`) is optional and **skips with a visible message** when `xcrun --find` cannot find the tool, as model-dependent tests do. | Both toolchains are installed here and both passed the full suite (4.1a), so the guarantee costs one extra command. The README promises that the Command Line Tools are enough, and a reader without Xcode must not find the project broken. | Xcode only (simpler, but it quietly ends the README's promise; see D-14). Command Line Tools only (forgoes validation, linting and profiling). |
+| D16 | **The CPU kernels sum in Double.** Activations and the KV cache stay Float32 between kernels; inside a kernel, a dot product, a sum of squares, the attention sums and the softmax accumulate in Double, and `exp`, `pow`, `sin` and `cos` run in Double (M4). | An oracle should be more accurate than what it is compared with, so that the order of a sum does not show up in the comparison. Cached against full-recompute logits agree to 1e-5 on the real model. Speed is not the oracle's job (31 tokens per second were measured with this). | Float32 accumulation as 7.5 first said; the Metal kernels keep it and are compared with tolerance (layer 4). |
+| D17 | **Debug builds of the library are optimized:** the `SwiftInfer` target carries `-O` in the debug configuration (`unsafeFlags`, M4). | Unoptimized, one SmolLM2 step took 2.35 to 2.6 s and a real-model test run of 156 steps took 402 s; optimized, a step takes 0.03 s, as in a release build, so the real-model tests run in seconds and stay in the default run. `@_optimize(speed)` on the two hottest functions changed nothing at `-Onone` (7.35 s against 7.05 s for three steps). `unsafeFlags` is allowed because the package's only product is the executable and nothing depends on the package. Delete the line to step through a kernel in a debugger. | Real-model tests that only run on request (they would rarely run); `@_optimize(speed)`. |
 
 ---
 
@@ -436,27 +443,34 @@ flowchart TD
 
 - `ModelConfig` is read from metadata: `{arch}.block_count`, `context_length`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, optional `attention.key_length`, `attention.layer_norm_rms_epsilon`, `rope.freq_base`, `rope.dimension_count`, and for MoE `expert_count`, `expert_used_count`, optional `expert_feed_forward_length`, `expert_weights_scale`. Missing required keys are errors, not defaults.
 - `ModelWeights` binds tensors **by name** and validates each one's dims and type against what the config implies. Orientation is never inferred from equal dimensions ([P035]'s rule). Names (all `[header]`): `token_embd.weight`, `output_norm.weight`, optional `output.weight`, and per block `attn_norm`, `attn_q/k/v/output`, optional `attn_q_norm`/`attn_k_norm`, `ffn_norm`, then either dense `ffn_gate/up/down` or MoE `ffn_gate_inp` plus `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps`.
+- **As built (M4), `ModelConfig`:** the required keys are `block_count`, `context_length`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `attention.layer_norm_rms_epsilon` and `rope.freq_base`; `head_count_kv` absent means as many KV heads as heads `[assumed]`, `attention.key_length` absent means `embedding_length / head_count`, and `rope.dimension_count` absent means the head dimension `[assumed]` until M7 meets the OLMoE files, which have none. SmolLM2 gives 30 blocks, width 576, 9 heads over 3 KV heads, head dimension 64, feed-forward 1,536, context 8,192, base 100,000, 64 rotated features, epsilon 1e-5. D14's rule applies to the loader too: a key that would change the output and that the engine does not implement is a typed error naming it (`logit_scale`, `residual_scale`, `embedding_scale`, `attention.scale`, `attn_logit_softcapping`, `final_logit_softcapping`, a `rope.scaling.type` other than `none`, a `rope.scaling.factor` other than 1, a `value_length` other than the head dimension). Counts are bounded, so a corrupt file cannot ask for a terabyte cache.
+- **As built (M4), `ModelWeights`:** every matrix must have dims exactly `[columns, rows]` (a transposed one is an error even when it is square), the three norms of a block and the output norm must be F32 and finite, every matrix must be in a format with a CPU decoder, the vocabulary size is the embedding's row count (and equals `llama.vocab_size` when the file has that key), an absent `output.weight` means the tied head (C9), and **every tensor of the file must be used**: a file with a tensor the engine does not know is a model it would run wrongly (`unexpectedTensor`, which names it).
 
 ### 7.5 CPU reference model (`CPU/`) · course: [P035], [P039], [P040]
 
 ```swift
 protocol DecoderBackend {
+    var vocabularySize: Int { get }     // M4: the session checks it against the tokenizer
+    var capacity: Int { get }           // M4: positions the cache can hold
+    var cachedLength: Int { get }       // M4: positions cached now
     /// Runs one token at `position`, appends K and V for every layer, returns logits [vocab].
     mutating func step(token: Int, position: Int) throws -> [Float]
-    /// Forget everything after `length` cached positions (prefix reuse, rollback).
-    mutating func truncateCache(to length: Int)
+    /// Forget everything after `length` cached positions (prefix reuse, rollback). M4: it throws on a length it cannot honor.
+    mutating func truncateCache(to length: Int) throws
 }
 ```
 
-- Plain loops with Float32 accumulation. Rows of a GEMV may run through `DispatchQueue.concurrentPerform`: each row's dot product is computed by one thread in a fixed order, so results do **not** depend on thread count.
-- **Named captures** use llama.cpp's own callback names where they exist (`attn_norm`, `Qcur`, `Kcur`, `Vcur`, `ffn_inp`, `ffn_norm`, `ffn_moe_topk`, `ffn_moe_weights`, `ffn_moe_out`, `l_out`, `result_norm`, `result_output`). That lets us compare against llama.cpp's `eval-callback` example (it exists `[source]`; its binary name and output format are `[assumed]`) when a reference build is available.
+- Plain loops, Float32 between kernels and **Double inside them** (D16; this text first said Float32 accumulation). Rows of a GEMV run through `DispatchQueue.concurrentPerform`: each row's dot product is computed by one thread in a fixed order, so results do **not** depend on thread count (a test compares 1 worker with 2, 3, 7, 12, 53, 200 and the default, bit for bit). This is the one place a pointer is shared between threads (12).
+- A step that fails half way (a decoder error in layer 17, say) truncates the cache to the length it started with, so that a failed step leaves no trace.
+- **Named captures** (not built in M4; they arrive with the per-layer comparison of M5) use llama.cpp's own callback names where they exist (`attn_norm`, `Qcur`, `Kcur`, `Vcur`, `ffn_inp`, `ffn_norm`, `ffn_moe_topk`, `ffn_moe_weights`, `ffn_moe_out`, `l_out`, `result_norm`, `result_output`). That lets us compare against llama.cpp's `eval-callback` example (it exists `[source]`; its binary name and output format are `[assumed]`) when a reference build is available.
 
 ### 7.6 KV cache (`KV/`) · course: [P022] to [P025], [P024]
 
 - **Layout:** `[layer][kvHead][position][headDim]`, F32, preallocated for `capacity` positions per layer. Head-major makes each head's K and V streams unit-stride for the attention kernel. This is the choice [P024] asks you to justify by measurement; M6 includes that experiment. Layout lives behind one `offset(layer, head, position)` function and constants passed to kernels, so it can change in one place.
 - **Invariants** from [P022]: sequential positions; capacity checked **before** any mutation; K stored after RoPE, V unrotated; append happens before attention so a token attends to itself ([P040]).
 - **Budget** printed at startup: `2 · L · T · Hkv · dh · b`. OLMoE: 256 KiB per token, so **1 GiB at 4,096 tokens** (MHA gives no GQA saving). SmolLM2: 45 KiB per token.
-- **Prefix reuse:** the session remembers the cached token IDs and, for a new prompt, prefills only the part after the longest common prefix, then `truncateCache(to:)` for the rest.
+- **As built (M4):** `KVLayout` holds the one `offset(layer:head:position:)` and the budget (`budgetBytes`, `bytesPerPosition`); `CPUKVCache` holds the F32 arrays and a per-layer count. `append` checks everything before it writes: sequential position, capacity, the length of the key and of the value, the layer. `truncate` can only shorten. SmolLM2: 46,080 bytes per position, 180 MiB at 4,096 positions, and a test makes the formula equal the allocated bytes. Layers are kept in step: `length` is the smallest count, and the model repairs a half-finished step (above).
+- **Prefix reuse (arrives with M6; M4 starts every generation from an empty cache):** the session remembers the cached token IDs and, for a new prompt, prefills only the part after the longest common prefix, then `truncateCache(to:)` for the rest.
 - **Ablation:** `--no-kv-cache` recomputes the full prefix at each step, for the O(T) versus O(T²) comparison.
 
 ### 7.7 MoE (`CPU/`, `Metal/`) · no course lesson; adapts [P008] and [P035]
@@ -499,8 +513,9 @@ Kernel catalogue:
 ### 7.9 Sampling and session (`Sampling/`, `Session/`) · course: [P038], [P040]
 
 - `Sampler` reuses [P038]'s fixed order: rank by (logit descending, id ascending), top-k, stable softmax, top-p, renormalize, seeded draw. Greedy draws nothing.
-- `GenerationSession` owns tokenizer, backend, sampler and token history. Stops on EOS, `--max-tokens`, or a full context. Streams decoded text as it arrives. Reports prefill and decode separately ([P044]).
-- **Library contract** shared by `generate`, `chat` and the server: a request is `(promptTokens, maxNewTokens, SamplingParams)`; a per-token callback returns `false` to cancel; the result carries a `FinishReason` (`eos`, `length`, `contextFull`, `cancelled`) and the counts `promptTokens`, `cachedTokens` (the reused prefix) and `completionTokens`.
+- `GenerationSession` owns tokenizer and backend; the sampler is built for each request. Stops on EOS, `--max-tokens`, or a full context. Streams decoded text as it arrives. Reports prefill and decode separately ([P044]).
+- **Library contract** shared by `generate`, `chat` and the server: a request is `(promptTokens, maxNewTokens, SamplingParams)` plus `renderSpecial`; a per-token callback returns `false` to cancel; the result carries a `FinishReason` (`eos`, `length`, `contextFull`, `cancelled`) and the counts `promptTokens`, `cachedTokens` (the reused prefix; from M6) and `completionTokens`.
+- **As built (M4):** prefill is the decode loop (D6). The token sampled last is never fed back, so the cache holds the prompt and all generated tokens but the last. The end-of-sequence token is neither delivered nor counted. **Only the model's `eos` ID ends a generation**; llama.cpp ends on a longer list of end-of-generation tokens, which M6's chat loop may need to match. A prompt longer than the cache, an empty prompt and a negative limit are typed errors raised before the first step. The streaming decoder (7.3) turns tokens into text, and what it still holds when generation stops is written out last (an unfinished character becomes U+FFFD), so the text equals the decoded IDs.
 - **Prefix-reuse rule:** take the longest common prefix `n` of the cached token IDs and the new prompt, but never reuse the whole prompt: reuse `min(n, prompt.count - 1)` so that the last prompt token is always run again and its logits exist. Reuse is by **token IDs, not text**: re-rendered assistant text may tokenize differently from what was generated, which only shortens the common prefix. Test: a warm run and a cold run give identical logits.
 
 ### 7.10 CLI (`SwiftInferCLI/`)
@@ -513,11 +528,22 @@ swiftinfer tokenize <model.gguf> "text" [--ids] [--no-parse-special] [--no-bos] 
 swiftinfer tokenize <model.gguf> --info                 # what the file's tokenizer contains
 swiftinfer generate <model.gguf> --prompt "..." [--max-tokens N] [--backend cpu|metal]
             [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe]
+                                                        # M4 built: all of these except --no-kv-cache (M6), --trace-moe (M7) and
+                                                        # --backend metal (M5); it also has --no-parse-special and --special.
+                                                        # The text goes to standard output, the report to standard error.
 swiftinfer chat     <model.gguf> [--preset smollm2|olmoe]
 swiftinfer serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|metal] [--preset smollm2|olmoe]
             [--ctx N] [--model-name NAME] [--api-key KEY] [--temp T] [--top-k K] [--top-p P] [--max-tokens N]
 swiftinfer check                                        # kernel-vs-oracle parity on random data
 swiftinfer bench    <model.gguf>                        # prefill/decode timing, bytes/token, achieved GB/s
+```
+
+Quick start after M4 (CPU only):
+
+```sh
+scripts/fetch-models.sh get smollm2-135m-q8
+swift run -c release swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
+    --prompt "Once upon a time" --max-tokens 64
 ```
 
 Quick start after M5:
@@ -599,9 +625,9 @@ The engine knows nothing about HTTP. `Server/` is a thin layer over `GenerationS
 | 4b. Kernel validation | The layer 4 tests again under Metal API and shader validation, with a deliberate out-of-bounds twin per kernel family (7.8) | Metal validation, which reports through its output only (4.1a) | No `[GPUDebug]` line for the real kernels; the twins **must** produce one |
 | 4c. Shader lint | The shader source compiled offline with all warnings as errors | `xcrun metal` (optional; needs the Metal Toolchain) | Clean, or skipped with a visible message |
 | 5. Model, CPU vs Metal | Named captures for every layer | CPU oracle | Within calibrated tolerance; **first-divergence report** ([P042]) |
-| 6. KV cache | Cached logits vs full recompute at several positions; cache growth; overflow and rollback errors | Full-prefix recompute ([P040]) | Within 1e-4; counts exact |
+| 6. KV cache | Cached logits vs full recompute at several positions; cache growth; overflow and rollback errors. **As built (M4):** 14 tiny models (F32, F16, Q8_0 and Q4_0 weights, MHA, MQA and GQA, tied and untied head, partial rotary, a non-square head, odd epsilon and base), each against a Double reference that never touches the cache and attends over the whole prefix with a causal mask; and SmolLM2 against the same reference reading the real file | Full-prefix recompute ([P040]); `ReferenceTransformer` in the test target | Within 1e-4 at every position (measured: 1.6e-6 on the tiny models, 1.05e-5 on SmolLM2); counts exact |
 | 7. MoE | Hand-computed 2-expert and 4-expert cases; routing invariants (k distinct ids; weights sum to 1 when renormalized; lowest-index tie-break); CPU vs Metal ids and weights | Hand values; CPU oracle | Ids **exact**; weights within 1e-5 |
-| 8. External | 3 to 5 prompts per model: top-5 logits at the last prompt position and a 32-token greedy continuation | **llama.cpp**, stored as small golden JSON | Top-1 agreement at each checked position; logits within a calibrated tolerance; greedy prefix equal, or the first divergence is explained by a near tie |
+| 8. External | 3 to 5 prompts per model: top-5 logits at the last prompt position and a 32-token greedy continuation. **As built (M4, SmolLM2):** 4 prompts (three of 32 tokens, one chat turn that ends in EOS after 7 tokens), the five likeliest tokens at every one of 104 steps, and the ten largest raw logits at the last prompt position, with llama.cpp's own noise floor stored beside them (4.1b) | **llama.cpp**, stored as small golden JSON (`generation-goldens.json`) | Teacher-forced top-1 agreement at every step, or a near tie for both engines; candidate gaps within the noise floor; raw logits within 1.25 times the noise floor; the free greedy run equals the golden one, or its first difference is a flagged near tie |
 | 9. Smoke | `generate` produces coherent text; `bench` report prints parity status | Human reading | n/a |
 | 10. Server wire | **HTTP parser:** valid requests fed whole and fed one byte at a time give identical results; malformed ones (no CRLF, oversized header, bad or duplicate `Content-Length`, `Transfer-Encoding`, bare LF) are typed errors. **Shapes:** every response and event type encodes all fields the spec requires, with nulls written explicitly (W2, W3, W6, W7); SSE framing; contiguous `sequence_number`. | Required-field lists transcribed from the OpenAPI spec (Appendix C) | Exact |
 | 10b. Server behavior | Streamed deltas concatenated equal the non-streamed text (temperature 0 and a fixed seed); a `stop` string never appears in the output and never splits across events (property test with random token boundaries and multi-byte text); a warm prefix-reuse run equals a cold run and reports `cached_tokens`; a fully cached prompt still returns logits; a client that disconnects mid-stream frees the engine within one token; three concurrent requests serialize; a slow-header client times out. | Our own non-streamed path; a cold run | Text exact; counts exact |
@@ -674,6 +700,9 @@ Each milestone is a **vertical slice**: after M4 you have a working CPU engine, 
 - **Exit (SmolLM2 Q8_0):** a 32-token greedy continuation matches the golden one for 3 prompts, or the first divergence is explained by a near tie. Cached equals full-recompute logits within 1e-4. Text is coherent. Tied head works (C9).
 - **Course:** [P013], [P015], [P016], [P018], [P022], [P023], [P035], [P038] to [P040].
 - **Expectation:** single-digit tokens per second on CPU; it is an oracle.
+- **Result (2026-12-10), every exit criterion met:** 357 tests in 35 suites pass (207 in 24 before M4); 150 tests in 11 suites are M4's, and a full run takes 25 to 32 seconds of test time in a debug build (the library is built with `-O`, D17). **SmolLM2 Q8_0 on the CPU runs at about 31 tokens per second** in decode (release build, M2 Max; the plan expected single digits), with 45 KiB of cache per position. *Greedy continuations:* for all three 32-token prompts the free greedy run equals llama.cpp's token for token (zero disagreements in 96 steps), and the chat turn equals it for its 7 tokens and then sits on a near tie (llama.cpp puts EOS ahead by 0.081, this engine puts token 657 ahead by 0.057). Teacher-forced, the top choice agrees at 103 of the 104 steps, and the one that does not is that near tie; the distance from the leader to the other four candidates agrees within 1.0 at every step (worst measured 0.58) and within 0.35 on average (measured 0.10 to 0.15); the ten largest raw logits at the last prompt position are within 1.25 times llama.cpp's own noise floor (worst measured 0.95 against floors of 0.76 to 1.07). *Cached against full recompute:* 14 tiny models (F32, F16, Q8_0 and Q4_0 weights; MHA, MQA and GQA; tied and untied head; partial rotary; a non-square head; an odd epsilon and base) and SmolLM2 itself agree with an independent Double reference at every position within 1e-4: **worst 1.6e-6 on the tiny models, 1.05e-5 on SmolLM2** (10 positions of 49,152 logits). A fresh recompute is bit-identical to the cached run, and a rollback reproduces its logits exactly. *Tied head (C9):* SmolLM2 has no `output.weight`, and a test shows that a tied model gives, bit for bit, the logits of a model whose separate head is a copy of the embedding. *Text:* greedy text is fluent and, as greedy text of a 135 M model is, repetitive; a seeded sample is repeatable. 131 bugs planted on purpose in the kernels, the cache, the model step, the weight and configuration checks, the sampler, the session and the command were each shown to the M4 test set: **125 are caught by a named test failure, 5 only by a crash of the test process, and 1 is an equivalent bug** that no test can tell from the original (the first run, of 103 bugs, left five alive and a second batch of 26 left six; see the guide). The full suite also passes under both toolchains installed on the machine (Command Line Tools, Swift 6.4: 357 tests in 26 s with the five known linker warnings; Xcode 27.2, Swift 6.4.2: 357 tests in 32 s), with the library and the tests built with warnings as errors. Guide: [`docs/guide/04-dense-model-on-cpu.md`](../guide/04-dense-model-on-cpu.md).
+- **Deviations:** (1) **The CPU kernels sum in Double** (D16), not Float32 as 7.5 first said, so that the oracle is more accurate than what is compared with it. (2) **Debug builds of the library are optimized** (D17): unoptimized, a SmolLM2 step took 2.35 to 2.6 s. (3) Speed: 31 tokens per second where single digits were expected; nothing was tuned. (4) **Four golden prompts, not three**, the fourth a chat turn that ends in EOS, and the comparison with llama.cpp is by rank and by gap against a measured noise floor, not "logits within a calibrated tolerance" alone: llama.cpp differs from itself by up to 1.07 logits across its own configurations (4.1b, R3). (5) The loaders are stricter than the plan: a key that would change the output and that the engine does not implement is a typed error, a transposed matrix is refused even when it is square, and **every tensor of the file must be used** (7.4). (6) **Only the model's own EOS ID ends a generation**; llama.cpp ends on a longer list of end-of-generation tokens, which M6's chat loop may need to match (7.9). (7) `DecoderBackend` gained `vocabularySize`, `capacity` and `cachedLength`, and `truncateCache` can throw (7.5). (8) **Named captures** were not built: they arrive with the per-layer comparison of M5 (7.5). (9) Verification layer 6's oracle is `ReferenceTransformer`, a Double model written for the tests that shares no code with the library, and layer 8's is the committed `generation-goldens.json` (section 8). (10) `ModelWeights` has an `internal` initializer that takes already-checked parts, used by one test to build a model with a deliberate fault. It is library code written for a test, which is why it is not `public` and says so in its comment. (11) `generate`'s report lists top-k and top-p when they are set (it first left them out, see below).
+- **Found while testing:** llama.cpp's noise floor, which no tolerance could have guessed and which the plan's "calibrate at M4" turned into a measurement (4.1b). **A bug that no logit can show:** rotating every query and key one position too far leaves every score, and so every logit, unchanged, because attention depends only on the distance between positions, yet the cache holds keys after RoPE and M6's prefix reuse will mix entries from different runs; the first planted-bug run found it alive and a test now checks the cache itself. A debug build 70 times too slow (D17). `llama-tokenize` dying with SIGBUS under overlapping launches (4.1b). And the planted bugs themselves: the first run left five alive (two length checks that had been tested in one direction only, and three behaviors that no test looked at: the position given to RoPE, which no logit shows, the boundaries of the sampler's draw, and the text a stream still holds back at the end), the second batch left six, of which three were checks that a later check covered by accident, so that "some error" passed (the tests now compare the whole error and use an overflow that wraps around to a believable number), one was an untested repair path that no valid file can reach, and one was equivalent. **The report of the sampled run left out `--top-k`; no planted bug had found it, reading the guide's own sample output did**, because the test of the report passed top-k and top-p and asserted only the temperature and the seed.
 
 ### M5 · Metal dense backend (XL)
 - **Build:** `MetalContext`, `WeightStore`, `ScratchPlan`, the kernels in the 7.8 catalogue except MoE, `MetalModel`, `check`, capture mode, `--backend metal`. With Xcode available (4.1a): the optional shader lint and the validation gate (7.8).
@@ -747,8 +776,8 @@ These are **hypotheses to be falsified by measurement**, not promises. Reporting
 | --- | --- | --- | --- |
 | R1 | **Tokenizer mismatch is silent.** Output is plausible but wrong. ICU categories and llama.cpp's tables may disagree on rare codepoints. | High | Golden IDs, Unicode fuzz, a hand-written scanner. **A golden mismatch blocks M4.** At M3 every golden vector matched, and so did every Unicode scalar in five contexts. The one known difference is the Unicode version of the class table (7.3). |
 | R2 | **Convention bugs** (C1 to C10): Q4_0 nibble order, RoPE pairing, dimension order, QK-norm width, renormalization. | High | One named test per ledger row; per-layer captures; fixtures derived from source. |
-| R3 | **Parity expectations too strict.** llama.cpp quantizes activations (C11) and sums in a different order. | Medium | Rank- and tolerance-based criteria, calibrated at M4 and M5. Never promise bit-exact. |
-| R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | **Closed at M3:** D-2 was decided yes and llama.cpp 1.1.1 is installed (4.1b). `llama-tokenize` served M3; `llama-eval-callback` and `llama-cli` are installed too, for M4 and M7, but have not been tried yet `[assumed]`. If the tool is absent the tests skip, and the committed goldens still run. |
+| R3 | **Parity expectations too strict.** llama.cpp quantizes activations (C11) and sums in a different order. | Medium | Rank- and tolerance-based criteria, calibrated at M4 and M5. Never promise bit-exact. **Calibrated at M4:** llama.cpp differs from itself by up to 1.07 logits across its own configurations (4.1b), and this engine differs from the reference configuration by at most 0.95 on the ten largest raw logits and by at most 0.58 on the distance between the leader and any of the other four candidates (mean 0.10 to 0.15). The tolerances are the measured noise floor, not values tuned until the tests pass. M5 compares the Metal model with the CPU oracle, where the noise floor is rounding, not llama.cpp's activation quantization. |
+| R4 | **No reference runtime here.** Golden outputs need llama.cpp or an equivalent. | High | **Closed at M3:** D-2 was decided yes and llama.cpp 1.1.1 is installed (4.1b). `llama-tokenize` served M3; `llama-server` and `llama-debug` served M4 (4.1b). `llama-eval-callback` and `llama-cli` are installed too, for M5's per-layer comparison and M7, but have not been tried yet `[assumed]`. If the tool is absent the tests skip, and the committed goldens still run. |
 | R5 | **Test infrastructure differs between toolchains.** On the Command Line Tools XCTest is absent and Swift Testing needs a compiler flag; under Xcode neither applies. The toolchains also differ in compiler (6.4 against 6.4.2), SDK and Swift Testing version. | Low | `scripts/test.sh` handles both (4.1a). The earlier assumption that installing Xcode later would change nothing was checked on 2026-12-09: the same 86 tests pass on both, and the script needed no change. D15 runs both before each milestone commit, which also catches Xcode-only tooling creeping into the build. |
 | R6 | **Runtime shader compile time** at startup. | Low–Medium | Measured at M0 for three trivial kernels: 443 ms for the first compile in a fresh process, 43 ms for unseen source text, 1 ms when cached. Re-measure at M5 with the real kernel set; lazy pipelines; `MTLBinaryArchive` if needed. |
 | R7 | **32-bit offsets** in kernels break above 4 GiB. | High | Verified that the GPU can address above 4 GiB `[local]`. Use `ulong` for byte offsets; sparse-file test (layer 1c). |
@@ -775,7 +804,7 @@ These keep the code educational:
 - **One concept per file**, aiming under about 300 lines. Each file's header comment names the course lesson it follows and the llama.cpp behavior it must match.
 - **Plain loops** in the CPU reference. No clever generics, no protocol hierarchies beyond `DecoderBackend`. A Metal kernel's CPU oracle has the same name with a `cpu` prefix.
 - **Typed errors** with actionable messages (`GGUFError`, `TokenizerError`, `ModelError`). No `fatalError` and no `try!` in library code; validate at the trust boundary.
-- **`unsafe` pointers only in `MappedFile` and the Metal buffer views**, each marked with a comment explaining the invariant.
+- **`unsafe` pointers only in `MappedFile`, the row decoders that read it, `CPUGEMV` (the output buffer that the GEMV workers share) and the Metal buffer views**, each marked with a comment explaining the invariant. A `precondition` guards an argument that only the library itself computes (the visible length passed to attention); anything that comes from a file or a caller is a typed error.
 - **Every convention gets a name** (C1 to C15) used in comments and test names, so a failing test points at the ledger row.
 - **Measure before optimizing**: each optimization records a prediction, a measurement and a verdict in `docs/guide/`.
 - **Imports allow-list** (`Foundation`, `Metal`, and `Testing` in tests), enforced by `scripts/test.sh`.
@@ -908,6 +937,24 @@ Download URLs follow `https://huggingface.co/<repo>/resolve/<revision>/<file>`; 
 | BOS, EOS (add BOS, add EOS) | 1 `<\|im_start\|>`, 2 `<\|im_end\|>` (no, no) | 50279 `<\|endoftext\|>` for both (no, no) |
 | Bytes with no token | 21: 0x04 0x06 0x13 0x14 0x16 0x1D 0xC0 0xC1 0xF1 0xF2 0xF5 to 0xFF | 13: 0xC0 0xC1 0xF5 to 0xFF |
 | `Hello`, `Ġworld` (` world`) | 19556, 905 | 12092, 1533 |
+
+**Known answers for M4 tests** `[local]`: the configuration read from the SmolLM2 file (it agrees with section 4.2), and the golden generations of `Tests/SwiftInferTests/Fixtures/generation-goldens.json`, made on 2026-12-10 with llama.cpp build 12977 on the CPU backend with an F32 KV cache and no flash attention (section 4.1b).
+
+| | SmolLM2 Q8_0 |
+| --- | --- |
+| Blocks, width, feed-forward, context | 30, 576, 1,536, 8,192 |
+| Heads, KV heads, head dimension | 9, 3, 64 |
+| RoPE | base 100,000, 64 rotated features, adjacent pairs (`llama`) |
+| RMS epsilon | 1e-5 |
+| Output head | tied: no `output.weight`; all 272 tensors are used |
+| KV cache | 46,080 bytes per position (45 KiB), 180 MiB at 4,096 positions |
+
+| Prompt | Prompt IDs | Greedy continuation (IDs) | Ends |
+| --- | --- | --- | --- |
+| `Once upon a time` | 6403, 1980, 253, 655 | 28, 339, 436, 253, 1805, 555, 28, 253, … (32) | length |
+| `The capital of France is` | 504, 3575, 282, 4649, 314 | 7042, 30, 7042, 314, 260, 3995, 2240, 281, … (32) | length |
+| `def fibonacci(n):` and a newline and four spaces | 1604, 3987, 46477, 24, 94, 727, … (7) | 3987, 46477, 24, 94, 25, 446, 3987, 46477, … (32) | length |
+| a chat turn: the default system message, then "What is the capital of France?" | 1, 9690, 198, 2683, 359, 253, … (37) | 504, 3575, 282, 4649, 314, 7042, 30 (`The capital of France is Paris.`), then 2 | EOS after 7 |
 
 ## Appendix B: tensor name map (supported architectures) `[header]`
 
