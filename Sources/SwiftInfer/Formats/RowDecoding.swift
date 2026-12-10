@@ -28,6 +28,8 @@ public enum FormatError: Error, Equatable, CustomStringConvertible {
     case unsupported(GGMLType)
     case wrongRowSize(type: GGMLType, columns: Int, expected: Int?, actual: Int)
     case lengthMismatch(what: String, expected: Int, actual: Int)
+    /// A value that a computation needs to be finite (a router logit, a softmax sum) is NaN or infinite.
+    case nonFinite(what: String)
 
     public var description: String {
         switch self {
@@ -40,6 +42,8 @@ public enum FormatError: Error, Equatable, CustomStringConvertible {
             return "\(columns) columns is not a positive multiple of the \(type.name) block size, \(type.blockSize)"
         case .lengthMismatch(let what, let expected, let actual):
             return "\(what) has \(actual) elements, but the row has \(expected) columns"
+        case .nonFinite(let what):
+            return "\(what) holds a NaN or an infinity"
         }
     }
 }

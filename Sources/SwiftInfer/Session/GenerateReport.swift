@@ -27,6 +27,8 @@ public struct GenerateOptions: Sendable {
     public var renderSpecial = false
     /// Keep the KV cache (the default) or recompute the full prefix at every step (the M6 ablation).
     public var usesCache = true
+    /// Print every layer's routing decision and an expert-usage histogram at the end (plan 7.7, MoE only).
+    public var traceMoE = false
 
     public init(prompt: String) {
         self.prompt = prompt
@@ -35,13 +37,38 @@ public struct GenerateOptions: Sendable {
 
 public enum GenerateError: Error, Equatable, CustomStringConvertible {
     case invalidContext(Int)
+    case traceWithoutExperts
 
     public var description: String {
         switch self {
         case .invalidContext(let value):
             return "--ctx \(value) is invalid: the context must hold at least one position"
+        case .traceWithoutExperts:
+            return "--trace-moe needs a mixture-of-experts model; this file is dense"
         }
     }
+}
+
+/// The `--trace-moe` section: one line per layer and token, then how often each expert was selected. Both are measured routing
+/// facts, not estimates; a dense model never reaches here.
+func moeTraceReport(_ routes: [MoERoute], config: ModelConfig) -> String {
+    guard !routes.isEmpty else { return "" }
+    var lines: [String] = ["", "MoE routing (expert ids, most likely first, and their weights)"]
+    for route in routes.sorted(by: { ($0.position, $0.layer) < ($1.position, $1.layer) }) {
+        let ids = route.expertIDs.map(String.init).joined(separator: ",")
+        let weights = route.weights.map { String(format: "%.4f", $0) }.joined(separator: ",")
+        lines.append("  position \(route.position), layer \(route.layer): experts [\(ids)] weights [\(weights)]")
+    }
+    var usage = [Int](repeating: 0, count: config.expertCount)
+    for route in routes { for expert in route.expertIDs { usage[expert] += 1 } }
+    let total = usage.reduce(0, +)
+    lines.append("")
+    lines.append("expert usage over \(routes.count) routing decisions (\(total) selections):")
+    for expert in usage.indices where usage[expert] > 0 {
+        let share = total > 0 ? 100 * Double(usage[expert]) / Double(total) : 0
+        lines.append(String(format: "  expert %2d: %6d selections (%5.2f%%)", expert, usage[expert], share))
+    }
+    return lines.joined(separator: "\n") + "\n"
 }
 
 /// Runs the whole command. Returns the report text.
@@ -61,12 +88,20 @@ public func runGenerate(path: String, options: GenerateOptions, emit: (String) -
 
     switch options.backend {
     case .cpu:
-        let model = try CPUModel(weights: weights, capacity: capacity)
-        return try generateAndReport(
+        var model = try CPUModel(weights: weights, capacity: capacity)
+        var traces: [MoERoute] = []
+        if options.traceMoE {
+            guard config.isMoE else { throw GenerateError.traceWithoutExperts }
+            model.onMoE = { traces.append($0) }
+        } else if config.isMoE {
+            // Nothing to set up: the route is computed either way, and the report says how many experts are used per token.
+        }
+        let report = try generateAndReport(
             backend: model, layout: model.cache.layout,
             backendRows: [("backend", "cpu: the readable reference implementation, which favors clarity over speed")],
             path: path, options: options, weights: weights, tokenizer: tokenizer, promptTokens: promptTokens, capacity: capacity,
             clock: clock, loadStart: loadStart, emit: emit)
+        return options.traceMoE ? report + moeTraceReport(traces, config: config) : report
     case .metal:
         let model = try MetalModel(weights: weights, capacity: capacity)
         let device = model.context.device.name

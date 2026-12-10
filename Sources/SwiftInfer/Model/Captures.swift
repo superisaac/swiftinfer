@@ -29,16 +29,26 @@ public enum CaptureName {
     public static func attentionResidual(_ layer: Int) -> String { "ffn_inp-\(layer)" }
     public static func feedForwardNorm(_ layer: Int) -> String { "ffn_norm-\(layer)" }
     public static func feedForwardActivation(_ layer: Int) -> String { "ffn_act-\(layer)" }
+    public static func moeTopK(_ layer: Int) -> String { "ffn_moe_topk-\(layer)" }
+    public static func moeWeights(_ layer: Int) -> String { "ffn_moe_weights-\(layer)" }
+    public static func moeOutput(_ layer: Int) -> String { "ffn_moe_out-\(layer)" }
     public static func layerOutput(_ layer: Int) -> String { "l_out-\(layer)" }
     public static let finalNorm = "result_norm"
     public static let logits = "result_output"
 
-    /// Every name a dense decoder of `layerCount` blocks produces for one token, in order: 9 per layer and 3 around them.
-    public static func sequence(layerCount: Int) -> [String] {
+    /// Every name a decoder of `layerCount` blocks produces for one token, in order: 9 per dense layer and 3 around them, or
+    /// 10 per mixture-of-experts layer (plan 7.5 and 7.7).
+    public static func sequence(layerCount: Int, mixtureOfExperts: Bool = false) -> [String] {
         var names = [embedding]
         for layer in 0..<layerCount {
             names += [attentionNorm(layer), query(layer), key(layer), value(layer), attentionContext(layer), attentionResidual(layer),
-                      feedForwardNorm(layer), feedForwardActivation(layer), layerOutput(layer)]
+                      feedForwardNorm(layer)]
+            if mixtureOfExperts {
+                names += [moeTopK(layer), moeWeights(layer), moeOutput(layer)]
+            } else {
+                names += [feedForwardActivation(layer)]
+            }
+            names.append(layerOutput(layer))
         }
         names += [finalNorm, logits]
         return names

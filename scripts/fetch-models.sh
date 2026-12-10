@@ -42,8 +42,11 @@ sha256_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
 size_of() { stat -f %z "$1"; }
 
 # curl with https only, also after redirects, and a few retries. The caller adds -o and the URL.
+# HTTP/1.1 and a low-speed abort: the Hugging Face CDN closed HTTP/2 streams repeatedly during M7 (curl error 18, "transfer
+# closed"), and a stalled stream otherwise waits forever. With --continue-at - the next attempt resumes where this one stopped.
 fetch() {
-    curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --show-error "$@"
+    curl --http1.1 --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --show-error \
+        --speed-limit 100000 --speed-time 30 "$@"
 }
 
 fields() {   # sets name-independent variables from the spec of $1

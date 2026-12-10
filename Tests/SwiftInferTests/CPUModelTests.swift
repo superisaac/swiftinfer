@@ -222,11 +222,12 @@ struct CPUModelTests {
         // A file that passes the checks of `ModelWeights` cannot make a step fail, so the broken model is assembled from the parts
         // of a valid one (the internal initializer exists for this).
         let good = try TinyModel(TinyModelSpec(blocks: 3)).weights()
-        let tooWide = good.layers[0].down                                  // [feedForward, embedding]: 64 columns
+        let baseDense = good.layers[0].dense!
+        let tooWide = baseDense.down                                         // [feedForward, embedding]: 64 columns
         func layer(_ base: LayerWeights, key: TensorInfo? = nil, value: TensorInfo? = nil) -> LayerWeights {
             LayerWeights(
                 attentionNorm: base.attentionNorm, query: base.query, key: key ?? base.key, value: value ?? base.value,
-                output: base.output, feedForwardNorm: base.feedForwardNorm, gate: base.gate, up: base.up, down: base.down)
+                output: base.output, feedForwardNorm: base.feedForwardNorm, feedForward: base.feedForward)
         }
         var layers = good.layers
         var head = good.outputProjection

@@ -10,6 +10,9 @@
 //   attention.layer_norm_rms_epsilon                                           required
 //   rope.freq_base                                                             required (llama.cpp would silently use 10000)
 //   rope.dimension_count                                                       optional: how many features of a head rotate. Absent: the whole head `[assumed]`
+//   expert_count, expert_used_count                                            required for an architecture with experts (`olmoe`)
+//   expert_feed_forward_length, expert_weights_scale                           optional: the expert width (default feed_forward_length),
+//                                                                              and a scale on the top-k weights (default 1)
 //
 // Missing required keys are errors, not defaults (plan 7.4): a model that runs with a guessed epsilon or RoPE base gives
 // fluent text that is slightly wrong, which nothing downstream can detect.
@@ -33,6 +36,15 @@ public struct ModelConfig: Equatable, Sendable {
     public let ropeFrequencyBase: Double
     /// The number of features at the start of each head that RoPE rotates; the rest are left alone.
     public let ropeDimensionCount: Int
+    /// Experts per layer and how many of them one token uses. 0 for a dense model (plan 4.4).
+    public let expertCount: Int
+    public let expertUsedCount: Int
+    /// The hidden width of one expert's feed-forward; for `olmoe` it equals `feedForwardLength`.
+    public let expertFeedForwardLength: Int
+    /// `expert_weights_scale`, applied to the top-k weights when it is neither 0 nor 1.
+    public let expertWeightsScale: Float
+    /// Divide the top-k weights by their sum. `olmoe` does not; the flag lives in the arch spec, not in the file.
+    public let renormalizeExpertWeights: Bool
 
     public var architecture: String { spec.name }
     /// Width of the concatenated query heads.
@@ -120,7 +132,53 @@ public struct ModelConfig: Equatable, Sendable {
         self.rmsEpsilon = Float(epsilon)
         self.ropeFrequencyBase = base
         self.ropeDimensionCount = ropeDimensionCount
+
+        if spec.hasExperts {
+            let count = try Self.dimension(file, prefix + "expert_count")
+            let used = try Self.dimension(file, prefix + "expert_used_count")
+            guard used <= count else {
+                throw ModelError.invalidValue(
+                    key: prefix + "expert_used_count", value: String(used), reason: "it is more than the \(count) experts there are")
+            }
+            let width = try Self.optionalDimension(file, prefix + "expert_feed_forward_length") ?? feedForwardLength
+            let scaleKey = prefix + "expert_weights_scale"
+            let scale: Float
+            if let value = file[scaleKey] {
+                guard let number = value.float else { throw ModelError.wrongType(key: scaleKey, expected: "a number") }
+                guard number.isFinite, number >= 0 else {
+                    throw ModelError.invalidValue(key: scaleKey, value: String(number), reason: "it must be a finite, non-negative number")
+                }
+                scale = Float(number)
+            } else {
+                scale = 1
+            }
+            // llama.cpp's olmoe graph hard-codes norm_w = false; a file that asked for renormalization would be a different model.
+            if let value = file[prefix + "expert_weights_norm"] {
+                guard let flag = value.boolean else { throw ModelError.wrongType(key: prefix + "expert_weights_norm", expected: "a boolean") }
+                guard flag == spec.renormalizeExpertWeights else {
+                    throw ModelError.unsupportedFeature(
+                        key: prefix + "expert_weights_norm", detail: "the \(spec.name) graph does not renormalize the top-k weights")
+                }
+            }
+            expertCount = count
+            expertUsedCount = used
+            expertFeedForwardLength = width
+            expertWeightsScale = scale
+            renormalizeExpertWeights = spec.renormalizeExpertWeights
+        } else {
+            if file[prefix + "expert_count"] != nil {
+                throw ModelError.unsupportedFeature(key: prefix + "expert_count", detail: "a mixture-of-experts feed-forward in a \(spec.name) file")
+            }
+            expertCount = 0
+            expertUsedCount = 0
+            expertFeedForwardLength = 0
+            expertWeightsScale = 1
+            renormalizeExpertWeights = false
+        }
     }
+
+    /// True when the feed-forward is a mixture of experts (plan 4.4).
+    public var isMoE: Bool { expertCount > 0 }
 
     // MARK: Reading keys
 

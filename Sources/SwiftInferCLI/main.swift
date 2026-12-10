@@ -21,7 +21,7 @@ Usage:
                                     the default is an error, because a dropped byte silently changes the prompt.
   swiftinfer tokenize FILE --info   What the tokenizer in FILE contains, including every special token.
   swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K] [--top-p P]
-                      [--seed S] [--ctx N] [--no-kv-cache] [--no-parse-special] [--special]
+                      [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe] [--no-parse-special] [--special]
                                     Continue TEXT with the model in FILE. The generated text goes to standard output and a
                                     report (cache size, prefill and decode speed, why it stopped) to standard error.
                                     --max-tokens N   stop after N new tokens (default 64)
@@ -30,6 +30,7 @@ Usage:
                                     --seed S         makes sampling repeatable (default 0)
                                     --ctx N          context size in tokens (default: the prompt plus --max-tokens)
                                     --no-kv-cache    recompute the whole prefix at every step (the ablation of plan 7.6)
+                                    --trace-moe      print each layer's selected experts and weights, then an expert histogram
                                     --no-parse-special   treat <|im_start|> and friends in TEXT as ordinary text
                                     --special        write control tokens into the output
                                     --backend        cpu (the default) is the readable reference; metal runs on the GPU
@@ -179,6 +180,7 @@ case "generate":
     var parseSpecial = true
     var renderSpecial = false
     var usesCache = true
+    var traceMoE = false
     while let argument = reader.next() {
         switch argument {
         case "--prompt": prompt = reader.value(for: argument)
@@ -200,6 +202,7 @@ case "generate":
             }
             backend = kind
         case "--no-kv-cache": usesCache = false
+        case "--trace-moe": traceMoE = true
         case "--no-parse-special": parseSpecial = false
         case "--special": renderSpecial = true
         case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for generate. Run 'swiftinfer help'.")
@@ -218,6 +221,7 @@ case "generate":
     options.parseSpecial = parseSpecial
     options.renderSpecial = renderSpecial
     options.usesCache = usesCache
+    options.traceMoE = traceMoE
     do {
         // The text is written as it is produced, so a long generation shows its progress.
         let report = try runGenerate(path: path, options: options) { text in

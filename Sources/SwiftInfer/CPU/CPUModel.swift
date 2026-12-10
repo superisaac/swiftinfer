@@ -22,6 +22,8 @@
 public struct CPUModel: DecoderBackend {
     public let weights: ModelWeights
     public private(set) var cache: CPUKVCache
+    /// `--trace-moe`: called with each layer's routing decision of each token. nil: no tracing and no work beyond the routing.
+    public var onMoE: ((MoERoute) -> Void)?
 
     /// - Parameters:
     ///   - capacity: how many positions the cache reserves. Allocated once, here.
@@ -80,6 +82,12 @@ public struct CPUModel: DecoderBackend {
                 var query = try cpuGEMV(layer.query, in: file, x: attentionInput)
                 var key = try cpuGEMV(layer.key, in: file, x: attentionInput)
                 let value = try cpuGEMV(layer.value, in: file, x: attentionInput)
+                if let weight = layer.queryNorm {
+                    query = cpuRMSNorm(query, weight: weight, epsilon: config.rmsEpsilon)
+                }
+                if let weight = layer.keyNorm {
+                    key = cpuRMSNorm(key, weight: weight, epsilon: config.rmsEpsilon)
+                }
                 cpuRope(&query, angles: angles, headCount: config.headCount, headDimension: config.headDimension, style: config.spec.ropeStyle)
                 cpuRope(&key, angles: angles, headCount: config.headCountKV, headDimension: config.headDimension, style: config.spec.ropeStyle)
                 note(CaptureName.query(index), query)
@@ -95,11 +103,22 @@ public struct CPUModel: DecoderBackend {
                 // Feed-forward
                 let feedForwardInput = cpuRMSNorm(residual, weight: layer.feedForwardNorm, epsilon: config.rmsEpsilon)
                 note(CaptureName.feedForwardNorm(index), feedForwardInput)
-                let gate = try cpuGEMV(layer.gate, in: file, x: feedForwardInput)
-                let up = try cpuGEMV(layer.up, in: file, x: feedForwardInput)
-                let activated = cpuSwiGLU(gate: gate, up: up)
-                note(CaptureName.feedForwardActivation(index), activated)
-                residual = cpuAdd(residual, try cpuGEMV(layer.down, in: file, x: activated))
+                switch layer.feedForward {
+                case .dense(let dense):
+                    let gate = try cpuGEMV(dense.gate, in: file, x: feedForwardInput)
+                    let up = try cpuGEMV(dense.up, in: file, x: feedForwardInput)
+                    let activated = cpuSwiGLU(gate: gate, up: up)
+                    note(CaptureName.feedForwardActivation(index), activated)
+                    residual = cpuAdd(residual, try cpuGEMV(dense.down, in: file, x: activated))
+                case .moe:
+                    let (output, route) = try cpuMixtureOfExperts(
+                        layer: index, position: position, weights: layer, config: config, file: file, x: feedForwardInput)
+                    onMoE?(route)
+                    note(CaptureName.moeTopK(index), route.expertIDs.map { Float($0) })
+                    note(CaptureName.moeWeights(index), route.weights)
+                    note(CaptureName.moeOutput(index), output)
+                    residual = cpuAdd(residual, output)
+                }
                 note(CaptureName.layerOutput(index), residual)
             }
 

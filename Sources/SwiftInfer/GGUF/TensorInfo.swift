@@ -25,4 +25,17 @@ public struct TensorInfo: Equatable, Sendable {
     public var rows: Int { elementCount / columns }
 
     public var rowByteCount: Int { byteCount / rows }
+
+    /// The 2-D view of one expert of a 3-D tensor (plan C2): for `ffn_gate_exps.weight` with dims `[2048, 1024, 64]`,
+    /// expert `e` is a `[2048, 1024]` matrix that starts `e × 1024` rows after the first. Every row has the same byte count,
+    /// so the slab is one multiplication and a smaller `TensorInfo`; no byte moves.
+    public func expertSlab(_ expert: Int) -> TensorInfo {
+        precondition(dims.count == 3, "\(name) is not a 3-D expert tensor")
+        precondition(expert >= 0 && expert < dims[2], "expert \(expert) is outside \(name), which has \(dims[2])")
+        let rowsPerSlab = dims[1]
+        let slabBytes = rowsPerSlab * rowByteCount
+        return TensorInfo(
+            name: name, dims: [dims[0], rowsPerSlab], type: type, offset: offset + expert * slabBytes,
+            byteCount: slabBytes, elementCount: rowsPerSlab * dims[0])
+    }
 }

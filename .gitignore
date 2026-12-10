@@ -7,3 +7,7 @@
 # Model weights are never committed (plan section 5); scripts/fetch-models.sh downloads them here.
 models/
 *.gguf
+
+# Python bytecode from the dev-only golden scripts
+__pycache__/
+*.pyc

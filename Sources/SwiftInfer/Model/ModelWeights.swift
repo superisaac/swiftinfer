@@ -15,6 +15,31 @@
 // Every tensor of the file must be consumed. A tensor this model does not use (a bias, a table of RoPE frequencies) is an
 // error: llama.cpp would apply it, so ignoring it would run a different model.
 
+/// The dense feed-forward of a `llama` block: `silu(gate · x) * (up · x)`, then `down` (plan 7.7).
+public struct DenseFeedForward: Sendable {
+    /// `[embedding, feedForwardLength]`.
+    public let gate: TensorInfo
+    public let up: TensorInfo
+    /// `[feedForwardLength, embedding]`.
+    public let down: TensorInfo
+}
+
+/// The mixture of experts of an `olmoe` block (plan 4.4 and 7.7): a router over every expert, then `expertUsedCount` expert FFNs.
+public struct MoEFeedForward: Sendable {
+    /// `[embedding, expertCount]`, F32.
+    public let router: TensorInfo
+    /// `[embedding, expertWidth, expertCount]`.
+    public let gateExperts: TensorInfo
+    public let upExperts: TensorInfo
+    /// `[expertWidth, embedding, expertCount]`.
+    public let downExperts: TensorInfo
+}
+
+public enum FeedForwardWeights: Sendable {
+    case dense(DenseFeedForward)
+    case moe(MoEFeedForward)
+}
+
 /// The tensors of one decoder block.
 public struct LayerWeights: Sendable {
     public let attentionNorm: [Float]
@@ -25,12 +50,36 @@ public struct LayerWeights: Sendable {
     public let value: TensorInfo
     /// `[headCount * headDimension, embedding]`.
     public let output: TensorInfo
+    /// QK-norm weights, whole vector (plan C7). nil for `llama`; both present for `olmoe`.
+    public let queryNorm: [Float]?
+    public let keyNorm: [Float]?
     public let feedForwardNorm: [Float]
-    /// `[embedding, feedForwardLength]`.
-    public let gate: TensorInfo
-    public let up: TensorInfo
-    /// `[feedForwardLength, embedding]`.
-    public let down: TensorInfo
+    public let feedForward: FeedForwardWeights
+
+    public var dense: DenseFeedForward? {
+        if case .dense(let weights) = feedForward { return weights }
+        return nil
+    }
+
+    public var moe: MoEFeedForward? {
+        if case .moe(let weights) = feedForward { return weights }
+        return nil
+    }
+
+    public init(
+        attentionNorm: [Float], query: TensorInfo, key: TensorInfo, value: TensorInfo, output: TensorInfo,
+        queryNorm: [Float]? = nil, keyNorm: [Float]? = nil, feedForwardNorm: [Float], feedForward: FeedForwardWeights
+    ) {
+        self.attentionNorm = attentionNorm
+        self.query = query
+        self.key = key
+        self.value = value
+        self.output = output
+        self.queryNorm = queryNorm
+        self.keyNorm = keyNorm
+        self.feedForwardNorm = feedForwardNorm
+        self.feedForward = feedForward
+    }
 }
 
 public final class ModelWeights: Sendable {
@@ -110,19 +159,52 @@ public final class ModelWeights: Sendable {
             outputProjection = try matrix("output.weight", columns: embedding, rows: vocabulary)
         }
 
+        /// A 3-D expert tensor: exact dims `[columns, rows, experts]`, decodable. Its rows are one slab after another (C2).
+        func experts(_ name: String, columns: Int, rows: Int, count: Int) throws -> TensorInfo {
+            let found = try tensor(name)
+            guard found.dims == [columns, rows, count] else {
+                throw ModelError.wrongTensorShape(name: name, expected: [columns, rows, count], actual: found.dims)
+            }
+            guard found.type.hasCPUDecoder else { throw ModelError.unsupportedTensorType(name: name, type: found.type) }
+            return found
+        }
+
         var layers: [LayerWeights] = []
         for block in 0..<config.blockCount {
             let prefix = "blk.\(block)."
+            // The order here is the order a truncated file meets the tensors, and a test names the first missing one.
+            let attentionNorm = try vector(prefix + "attn_norm.weight", count: embedding)
+            let query = try matrix(prefix + "attn_q.weight", columns: embedding, rows: config.queryWidth)
+            let key = try matrix(prefix + "attn_k.weight", columns: embedding, rows: config.keyValueWidth)
+            let value = try matrix(prefix + "attn_v.weight", columns: embedding, rows: config.keyValueWidth)
+            let output = try matrix(prefix + "attn_output.weight", columns: config.queryWidth, rows: embedding)
+            let queryNorm = config.spec.qkNorm == .wholeVector ? try vector(prefix + "attn_q_norm.weight", count: config.queryWidth) : nil
+            let keyNorm = config.spec.qkNorm == .wholeVector ? try vector(prefix + "attn_k_norm.weight", count: config.keyValueWidth) : nil
+            let feedForwardNorm = try vector(prefix + "ffn_norm.weight", count: embedding)
+            let feedForward: FeedForwardWeights
+            if config.isMoE {
+                // The router is F32 in llama.cpp's MoE graph (Appendix B); a quantized one would change the probabilities.
+                let router = try matrix(prefix + "ffn_gate_inp.weight", columns: embedding, rows: config.expertCount)
+                guard router.type == .f32 else {
+                    throw ModelError.wrongTensorType(name: router.name, expected: "F32", actual: router.type)
+                }
+                feedForward = .moe(MoEFeedForward(
+                    router: router,
+                    gateExperts: try experts(prefix + "ffn_gate_exps.weight", columns: embedding,
+                                             rows: config.expertFeedForwardLength, count: config.expertCount),
+                    upExperts: try experts(prefix + "ffn_up_exps.weight", columns: embedding,
+                                           rows: config.expertFeedForwardLength, count: config.expertCount),
+                    downExperts: try experts(prefix + "ffn_down_exps.weight", columns: config.expertFeedForwardLength,
+                                             rows: embedding, count: config.expertCount)))
+            } else {
+                feedForward = .dense(DenseFeedForward(
+                    gate: try matrix(prefix + "ffn_gate.weight", columns: embedding, rows: config.feedForwardLength),
+                    up: try matrix(prefix + "ffn_up.weight", columns: embedding, rows: config.feedForwardLength),
+                    down: try matrix(prefix + "ffn_down.weight", columns: config.feedForwardLength, rows: embedding)))
+            }
             layers.append(LayerWeights(
-                attentionNorm: try vector(prefix + "attn_norm.weight", count: embedding),
-                query: try matrix(prefix + "attn_q.weight", columns: embedding, rows: config.queryWidth),
-                key: try matrix(prefix + "attn_k.weight", columns: embedding, rows: config.keyValueWidth),
-                value: try matrix(prefix + "attn_v.weight", columns: embedding, rows: config.keyValueWidth),
-                output: try matrix(prefix + "attn_output.weight", columns: config.queryWidth, rows: embedding),
-                feedForwardNorm: try vector(prefix + "ffn_norm.weight", count: embedding),
-                gate: try matrix(prefix + "ffn_gate.weight", columns: embedding, rows: config.feedForwardLength),
-                up: try matrix(prefix + "ffn_up.weight", columns: embedding, rows: config.feedForwardLength),
-                down: try matrix(prefix + "ffn_down.weight", columns: config.feedForwardLength, rows: embedding)))
+                attentionNorm: attentionNorm, query: query, key: key, value: value, output: output,
+                queryNorm: queryNorm, keyNorm: keyNorm, feedForwardNorm: feedForwardNorm, feedForward: feedForward))
         }
 
         // Every tensor must have been used. The first leftover in file order is named.

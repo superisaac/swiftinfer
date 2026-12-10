@@ -38,6 +38,18 @@ struct TinyModelSpec {
     var extraMetadata: [MetadataEntry] = []
     /// Also write the toy tokenizer of the course (266 tokens), so that the file can serve a whole generation.
     var includeToyTokenizer = false
+    /// Experts per layer. 0 writes a dense `llama` model; > 0 writes an `olmoe` model with a softmax router, no
+    /// renormalization, a whole-vector QK-norm and NEOX RoPE (plan 4.4 and 7.7). `expertsUsed` is the top-k.
+    var experts = 0
+    var expertsUsed = 0
+    /// One expert's feed-forward width. nil: the dense `feedForward` width.
+    var expertFeedForward: Int?
+    /// Write the QK-norm tensors. Implied by `experts > 0`.
+    var qkNorm = false
+
+    var architecture: String { experts > 0 ? "olmoe" : "llama" }
+    var expertWidth: Int { expertFeedForward ?? feedForward }
+    var hasQKNorm: Bool { qkNorm || experts > 0 }
 
     var headDimension: Int { keyLength ?? embedding / heads }
     var queryWidth: Int { heads * headDimension }
@@ -112,28 +124,51 @@ struct TinyModel {
             matrix(prefix + "attn_k.weight", columns: spec.embedding, rows: spec.keyValueWidth)
             matrix(prefix + "attn_v.weight", columns: spec.embedding, rows: spec.keyValueWidth)
             matrix(prefix + "attn_output.weight", columns: spec.queryWidth, rows: spec.embedding)
+            if spec.hasQKNorm {
+                norm(prefix + "attn_q_norm.weight", count: spec.queryWidth)
+                norm(prefix + "attn_k_norm.weight", count: spec.keyValueWidth)
+            }
             norm(prefix + "ffn_norm.weight", count: spec.embedding)
-            matrix(prefix + "ffn_gate.weight", columns: spec.embedding, rows: spec.feedForward)
-            matrix(prefix + "ffn_up.weight", columns: spec.embedding, rows: spec.feedForward)
-            matrix(prefix + "ffn_down.weight", columns: spec.feedForward, rows: spec.embedding)
+            if spec.experts > 0 {
+                // The router is F32 (Appendix B), the expert tensors are 3-D with the expert as the last dimension (C2).
+                add(prefix + "ffn_gate_inp.weight", dims: [spec.embedding, spec.experts], type: .f32, scale: 0.5)
+                add(prefix + "ffn_gate_exps.weight", dims: [spec.embedding, spec.expertWidth, spec.experts],
+                    type: spec.matrixType, scale: 1 / Double(spec.embedding).squareRoot())
+                add(prefix + "ffn_up_exps.weight", dims: [spec.embedding, spec.expertWidth, spec.experts],
+                    type: spec.matrixType, scale: 1 / Double(spec.embedding).squareRoot())
+                add(prefix + "ffn_down_exps.weight", dims: [spec.expertWidth, spec.embedding, spec.experts],
+                    type: spec.matrixType, scale: 1 / Double(spec.expertWidth).squareRoot())
+            } else {
+                matrix(prefix + "ffn_gate.weight", columns: spec.embedding, rows: spec.feedForward)
+                matrix(prefix + "ffn_up.weight", columns: spec.embedding, rows: spec.feedForward)
+                matrix(prefix + "ffn_down.weight", columns: spec.feedForward, rows: spec.embedding)
+            }
         }
 
+        let arch = spec.architecture
         var metadata: [MetadataEntry] = [
-            .value("general.architecture", .string("llama")),
-            .value("llama.block_count", .uint32(UInt32(spec.blocks))),
-            .value("llama.context_length", .uint32(UInt32(spec.context))),
-            .value("llama.embedding_length", .uint32(UInt32(spec.embedding))),
-            .value("llama.feed_forward_length", .uint32(UInt32(spec.feedForward))),
-            .value("llama.attention.head_count", .uint32(UInt32(spec.heads))),
-            .value("llama.attention.head_count_kv", .uint32(UInt32(spec.kvHeads))),
-            .value("llama.attention.layer_norm_rms_epsilon", .float32(spec.epsilon)),
-            .value("llama.rope.freq_base", .float32(spec.ropeBase)),
+            .value("general.architecture", .string(arch)),
+            .value("\(arch).block_count", .uint32(UInt32(spec.blocks))),
+            .value("\(arch).context_length", .uint32(UInt32(spec.context))),
+            .value("\(arch).embedding_length", .uint32(UInt32(spec.embedding))),
+            .value("\(arch).feed_forward_length", .uint32(UInt32(spec.feedForward))),
+            .value("\(arch).attention.head_count", .uint32(UInt32(spec.heads))),
+            .value("\(arch).attention.head_count_kv", .uint32(UInt32(spec.kvHeads))),
+            .value("\(arch).attention.layer_norm_rms_epsilon", .float32(spec.epsilon)),
+            .value("\(arch).rope.freq_base", .float32(spec.ropeBase)),
         ]
         if let ropeDimensions = spec.ropeDimensions {
-            metadata.append(.value("llama.rope.dimension_count", .uint32(UInt32(ropeDimensions))))
+            metadata.append(.value("\(arch).rope.dimension_count", .uint32(UInt32(ropeDimensions))))
         }
         if let keyLength = spec.keyLength {
-            metadata.append(.value("llama.attention.key_length", .uint32(UInt32(keyLength))))
+            metadata.append(.value("\(arch).attention.key_length", .uint32(UInt32(keyLength))))
+        }
+        if spec.experts > 0 {
+            metadata.append(.value("\(arch).expert_count", .uint32(UInt32(spec.experts))))
+            metadata.append(.value("\(arch).expert_used_count", .uint32(UInt32(spec.expertsUsed))))
+            if spec.expertFeedForward != nil {
+                metadata.append(.value("\(arch).expert_feed_forward_length", .uint32(UInt32(spec.expertWidth))))
+            }
         }
         metadata += spec.extraMetadata
         if spec.includeToyTokenizer {
@@ -157,7 +192,10 @@ struct TinyModel {
         ReferenceTransformer(
             blocks: spec.blocks, embedding: spec.embedding, heads: spec.heads, kvHeads: spec.kvHeads,
             headDimension: spec.headDimension, rotatedFeatures: spec.ropeDimensions ?? spec.headDimension,
-            ropeBase: Double(spec.ropeBase), epsilon: Double(spec.epsilon), pairing: .adjacent, weights: DecodedWeights(tensors: tensors))
+            ropeBase: Double(spec.ropeBase), epsilon: Double(spec.epsilon),
+            pairing: spec.experts > 0 ? .halves : .adjacent,
+            experts: spec.experts, expertsUsed: spec.expertsUsed, expertFeedForward: spec.expertWidth,
+            qkNorm: spec.hasQKNorm, weights: DecodedWeights(tensors: tensors))
     }
 }
 
@@ -176,6 +214,8 @@ protocol ReferenceWeights {
     func vector(_ name: String) -> [Double]
     /// `matrix · v` for every `v` of `vectors`.
     func multiply(_ name: String, _ vectors: [[Double]]) -> [[Double]]
+    /// `rows` rows of `matrix` starting at `rowOffset` times each vector. An expert's slab of a 3-D tensor (plan C2).
+    func multiply(_ name: String, _ vectors: [[Double]], rowOffset: Int, rows: Int) -> [[Double]]
 }
 
 struct DecodedWeights: ReferenceWeights {
@@ -187,10 +227,15 @@ struct DecodedWeights: ReferenceWeights {
 
     func multiply(_ name: String, _ vectors: [[Double]]) -> [[Double]] {
         let matrix = tensors[name]!
+        return multiply(name, vectors, rowOffset: 0, rows: matrix.rows)
+    }
+
+    func multiply(_ name: String, _ vectors: [[Double]], rowOffset: Int, rows: Int) -> [[Double]] {
+        let matrix = tensors[name]!
         return vectors.map { vector in
-            (0..<matrix.rows).map { row in
+            (0..<rows).map { row in
                 var total = 0.0
-                for column in 0..<matrix.columns { total += matrix.values[row * matrix.columns + column] * vector[column] }
+                for column in 0..<matrix.columns { total += matrix.values[(rowOffset + row) * matrix.columns + column] * vector[column] }
                 return total
             }
         }
@@ -209,8 +254,18 @@ struct FileWeights: ReferenceWeights {
     func vector(_ name: String) -> [Double] { row(name, 0) }
 
     func multiply(_ name: String, _ vectors: [[Double]]) -> [[Double]] {
+        // The library's GEMV is optimized and row-parallel; the test target is not compiled with -O, so the whole-matrix case
+        // must use it or a 49,152-row output head takes minutes (found when the slab method was added for M7).
         let tensor = file.tensor(named: name)!
         return vectors.map { try! cpuGEMV(tensor, in: file, x: $0.map(Float.init)).map(Double.init) }
+    }
+
+    func multiply(_ name: String, _ vectors: [[Double]], rowOffset: Int, rows: Int) -> [[Double]] {
+        let tensor = file.tensor(named: name)!
+        if rowOffset == 0 && rows == tensor.rows { return multiply(name, vectors) }
+        return vectors.map { vector in
+            (0..<rows).map { try! Double(file.dot(row: rowOffset + $0, of: tensor, with: vector.map(Float.init))) }
+        }
     }
 }
 
@@ -233,6 +288,12 @@ struct ReferenceTransformer {
     var ropeBase: Double
     var epsilon: Double
     var pairing: Pairing
+    /// 0: dense. > 0: a softmax router and `expertsUsed` expert FFNs of `expertFeedForward` hidden features (plan 4.4).
+    var experts: Int = 0
+    var expertsUsed: Int = 0
+    var expertFeedForward: Int = 0
+    /// Whole-vector QK-norm before RoPE (plan C7).
+    var qkNorm: Bool = false
     let weights: any ReferenceWeights
 
     /// The logits at every position of `tokens`: the whole prompt in one pass, with a causal mask and no cache.
@@ -248,6 +309,12 @@ struct ReferenceTransformer {
             var queries = weights.multiply(prefix + "attn_q.weight", normed)
             var keys = weights.multiply(prefix + "attn_k.weight", normed)
             let values = weights.multiply(prefix + "attn_v.weight", normed)
+            if qkNorm {
+                let queryNorm = weights.vector(prefix + "attn_q_norm.weight")
+                let keyNorm = weights.vector(prefix + "attn_k_norm.weight")
+                queries = queries.map { rmsNorm($0, queryNorm) }
+                keys = keys.map { rmsNorm($0, keyNorm) }
+            }
             for position in 0..<length {
                 rotate(&queries[position], heads: heads, position: position)
                 rotate(&keys[position], heads: kvHeads, position: position)
@@ -279,11 +346,36 @@ struct ReferenceTransformer {
             // Feed-forward
             let feedForwardNorm = weights.vector(prefix + "ffn_norm.weight")
             let normedAgain = residual.map { rmsNorm($0, feedForwardNorm) }
-            let gate = weights.multiply(prefix + "ffn_gate.weight", normedAgain)
-            let up = weights.multiply(prefix + "ffn_up.weight", normedAgain)
-            let hidden = zip(gate, up).map { pair in zip(pair.0, pair.1).map { g, u in g / (1 + exp(-g)) * u } }
-            let down = weights.multiply(prefix + "ffn_down.weight", hidden)
-            residual = zip(residual, down).map { zip($0, $1).map(+) }
+            if experts == 0 {
+                let gate = weights.multiply(prefix + "ffn_gate.weight", normedAgain)
+                let up = weights.multiply(prefix + "ffn_up.weight", normedAgain)
+                let hidden = zip(gate, up).map { pair in zip(pair.0, pair.1).map { g, u in g / (1 + exp(-g)) * u } }
+                let down = weights.multiply(prefix + "ffn_down.weight", hidden)
+                residual = zip(residual, down).map { zip($0, $1).map(+) }
+            } else {
+                // The same recipe as the library's cpuMixtureOfExperts, written independently in Double: softmax over every
+                // expert, top-k by (probability, id), each expert's silu(gate x) * (up x) through its slab, no renormalization.
+                residual = (0..<length).map { position in
+                    let x = normedAgain[position]
+                    let router = weights.multiply(prefix + "ffn_gate_inp.weight", [x])[0]
+                    let probabilities = softmax(router)
+                    let order = probabilities.indices.sorted {
+                        probabilities[$0] == probabilities[$1] ? $0 < $1 : probabilities[$0] > probabilities[$1]
+                    }
+                    var output = [Double](repeating: 0, count: embedding)
+                    for expert in order.prefix(expertsUsed) {
+                        let gate = weights.multiply(prefix + "ffn_gate_exps.weight", [x],
+                                                    rowOffset: expert * expertFeedForward, rows: expertFeedForward)[0]
+                        let up = weights.multiply(prefix + "ffn_up_exps.weight", [x],
+                                                  rowOffset: expert * expertFeedForward, rows: expertFeedForward)[0]
+                        let hidden = zip(gate, up).map { g, u in g / (1 + exp(-g)) * u }
+                        let down = weights.multiply(prefix + "ffn_down_exps.weight", [hidden],
+                                                    rowOffset: expert * embedding, rows: embedding)[0]
+                        for feature in 0..<embedding { output[feature] += probabilities[expert] * down[feature] }
+                    }
+                    return zip(residual[position], output).map(+)
+                }
+            }
         }
 
         let outputNorm = weights.vector("output_norm.weight")

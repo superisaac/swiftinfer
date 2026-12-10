@@ -49,9 +49,10 @@ struct ModelWeightsTests {
             try check(layer.key, prefix + "attn_k.weight")
             try check(layer.value, prefix + "attn_v.weight")
             try check(layer.output, prefix + "attn_output.weight")
-            try check(layer.gate, prefix + "ffn_gate.weight")
-            try check(layer.up, prefix + "ffn_up.weight")
-            try check(layer.down, prefix + "ffn_down.weight")
+            let dense = try #require(layer.dense)
+            try check(dense.gate, prefix + "ffn_gate.weight")
+            try check(dense.up, prefix + "ffn_up.weight")
+            try check(dense.down, prefix + "ffn_down.weight")
             #expect(layer.attentionNorm.map(Double.init) == model.tensors[prefix + "attn_norm.weight"]?.values)
             #expect(layer.feedForwardNorm.map(Double.init) == model.tensors[prefix + "ffn_norm.weight"]?.values)
         }
@@ -64,7 +65,8 @@ struct ModelWeightsTests {
         let layer = weights.layers[0]
         #expect(weights.tokenEmbedding.dims == [32, 40])
         #expect(layer.query.dims == [32, 32] && layer.key.dims == [32, 16] && layer.value.dims == [32, 16] && layer.output.dims == [32, 32])
-        #expect(layer.gate.dims == [32, 64] && layer.up.dims == [32, 64] && layer.down.dims == [64, 32])
+        let dense = try #require(layer.dense)
+        #expect(dense.gate.dims == [32, 64] && dense.up.dims == [32, 64] && dense.down.dims == [64, 32])
         #expect(layer.attentionNorm.count == 32 && layer.feedForwardNorm.count == 32 && weights.outputNorm.count == 32)
     }
 
@@ -98,7 +100,8 @@ struct ModelWeightsTests {
         let layer = try #require(weights.layers.first)
         #expect(layer.query.dims == [576, 576] && layer.key.dims == [576, 192] && layer.value.dims == [576, 192])
         #expect(layer.output.dims == [576, 576])
-        #expect(layer.gate.dims == [576, 1536] && layer.up.dims == [576, 1536] && layer.down.dims == [1536, 576])
+        let dense = try #require(layer.dense)
+        #expect(dense.gate.dims == [576, 1536] && dense.up.dims == [576, 1536] && dense.down.dims == [1536, 576])
         #expect(layer.attentionNorm.count == 576 && weights.outputNorm.count == 576)
         #expect(weights.layers.allSatisfy { $0.attentionNorm.allSatisfy(\.isFinite) && $0.feedForwardNorm.allSatisfy(\.isFinite) })
         // 1 embedding, 1 output norm, and 9 tensors in each of the 30 blocks: every one of the file's 272 is bound.

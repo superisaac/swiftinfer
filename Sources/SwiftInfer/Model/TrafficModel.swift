@@ -40,8 +40,18 @@ public struct TrafficModel: Sendable {
         let config = weights.config
         var total = 0
         for layer in weights.layers {
-            for matrix in [layer.query, layer.key, layer.value, layer.output, layer.gate, layer.up, layer.down] { total += matrix.byteCount }
+            for matrix in [layer.query, layer.key, layer.value, layer.output] { total += matrix.byteCount }
             total += (layer.attentionNorm.count + layer.feedForwardNorm.count) * MemoryLayout<Float>.stride
+            total += ((layer.queryNorm?.count ?? 0) + (layer.keyNorm?.count ?? 0)) * MemoryLayout<Float>.stride
+            switch layer.feedForward {
+            case .dense(let dense):
+                total += dense.gate.byteCount + dense.up.byteCount + dense.down.byteCount
+            case .moe(let moe):
+                // A token reads the router and only the experts it was routed to (plan 4.4 and section 10).
+                total += moe.router.byteCount
+                let expertBytes = moe.gateExperts.byteCount + moe.upExperts.byteCount + moe.downExperts.byteCount
+                total += expertBytes * config.expertUsedCount / config.expertCount
+            }
         }
         total += weights.outputNorm.count * MemoryLayout<Float>.stride
         total += weights.outputProjection.byteCount

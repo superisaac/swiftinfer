@@ -57,6 +57,9 @@ public final class MetalModel: DecoderBackend {
     /// - Parameter layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
     public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor) throws {
         let config = weights.config
+        guard !config.isMoE else {
+            throw MetalError.unsupported("the Metal backend does not run mixture-of-experts models yet (M8); use --backend cpu")
+        }
         guard capacity <= StepEncoder.maximumContext else {
             throw MetalError.unsupported(
                 "a context of \(capacity) positions is longer than the \(StepEncoder.maximumContext) that the attention kernel runs, with the scores of a head in threadgroup memory (the online softmax of P019 would lift the limit)")
@@ -78,10 +81,13 @@ public final class MetalModel: DecoderBackend {
         var boundLayers: [BoundLayer] = []
         for (index, layer) in weights.layers.enumerated() {
             let prefix = "blk.\(index)."
+            guard let dense = layer.dense else {
+                throw MetalError.unsupported("the Metal backend does not run mixture-of-experts models yet (M8); use --backend cpu")
+            }
             boundLayers.append(BoundLayer(
                 attentionNorm: try norm(prefix + "attn_norm.weight"), query: try bound(layer.query), key: try bound(layer.key),
                 value: try bound(layer.value), output: try bound(layer.output), feedForwardNorm: try norm(prefix + "ffn_norm.weight"),
-                gate: try bound(layer.gate), up: try bound(layer.up), down: try bound(layer.down)))
+                gate: try bound(dense.gate), up: try bound(dense.up), down: try bound(dense.down)))
         }
 
         self.context = context
