@@ -86,7 +86,8 @@ public final class Socket: @unchecked Sendable {
         guard client >= 0 else { throw SocketError.system("accept", code: errno) }
         var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         inet_ntop(AF_INET, &address.sin_addr, &text, socklen_t(INET_ADDRSTRLEN))
-        return try Socket(fd: client, peer: String(cString: text))
+        let bytes = text.map { UInt8(bitPattern: $0) }.prefix { $0 != 0 }
+        return try Socket(fd: client, peer: String(decoding: bytes, as: UTF8.self))
     }
 
     public func setTimeout(seconds: Int, forWriting: Bool) {

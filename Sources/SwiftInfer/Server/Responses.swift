@@ -111,10 +111,11 @@ public enum Responses {
             if stream {
                 let apiError = (error as? APIError) ?? APIError.internalError("\(error)")
                 let errorObject: [String: Any] = ["code": apiError.code ?? "server_error", "message": apiError.message]
-                if let data = try? JSONSerialization.data(withJSONObject: [
+                let errorEvent: [String: Any] = [
                     "type": "error", "sequence_number": sequence, "code": apiError.code ?? "server_error",
-                    "message": apiError.message, "param": apiError.param ?? NSNull(),
-                ]) {
+                    "message": apiError.message, "param": apiError.param.map { $0 as Any } ?? NSNull(),
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: errorEvent) {
                     try? responder.sendEvent(event: "error", data: String(decoding: data, as: UTF8.self))
                     sequence += 1
                 }
