@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Enforces the dependency policy of the plan (section 1, acceptance item 4; decision D1):
 #   * Package.swift declares no package dependencies.
-#   * The library imports only Foundation and Metal.
+#   * The library imports only Foundation and Metal; Server/ may also import Darwin for BSD sockets (plan 7.11).
 #   * The command-line target imports those plus the library itself.
 #   * Tests may also import Testing.
 #   * Every folder under Sources/ is a known target, so a new target cannot dodge the check.
@@ -29,6 +29,28 @@ check_dir() {
     return $status
 }
 
+# check_dir_excluding DIR MODULES... SKIP: like check_dir, but the lines under SKIP are left to their own check.
+check_dir_excluding() {
+    local dir="$1"; shift
+    local skip="${!#}"
+    local modules=("${@:1:$#-1}")
+    [[ -d "$dir" ]] || return 0
+    local status=0 line file rest number text module
+    while IFS= read -r line; do
+        file=${line%%:*}
+        [[ "$file" == "$skip"/* ]] && continue
+        rest=${line#*:}; number=${rest%%:*}; text=${rest#*:}
+        module=$(printf '%s\n' "$text" | sed -E \
+            's/^[[:space:]]*(@testable[[:space:]]+|@_exported[[:space:]]+)?(public[[:space:]]+|internal[[:space:]]+|package[[:space:]]+)?import[[:space:]]+((struct|class|enum|protocol|func|var|let|typealias)[[:space:]]+)?([A-Za-z0-9_]+).*/\5/')
+        local allowed=" ${modules[*]} "
+        if [[ "$allowed" != *" $module "* ]]; then
+            echo "$file:$number: 'import $module' is not allowed here (allowed:$allowed)"
+            status=1
+        fi
+    done < <(grep -rnE '^[[:space:]]*(@testable[[:space:]]+|@_exported[[:space:]]+)?(public[[:space:]]+|internal[[:space:]]+|package[[:space:]]+)?import[[:space:]]' --include='*.swift' "$dir" || true)
+    return $status
+}
+
 check_tree() {
     local root="$1" status=0 target
     if grep -nE '\.package\(' "$root/Package.swift" >/dev/null 2>&1; then
@@ -43,7 +65,8 @@ check_tree() {
             esac
         done
     fi
-    check_dir "$root/Sources/SwiftInfer" Foundation Metal || status=1
+    check_dir_excluding "$root/Sources/SwiftInfer" Foundation Metal "$root/Sources/SwiftInfer/Server" || status=1
+    check_dir "$root/Sources/SwiftInfer/Server" Foundation Metal Darwin || status=1
     check_dir "$root/Sources/SwiftInferCLI" Foundation Metal SwiftInfer || status=1
     check_dir "$root/Tests" Foundation Metal Testing SwiftInfer || status=1
     return $status
@@ -81,6 +104,6 @@ self_test() {
 case "${1:-}" in
     --self-test) self_test ;;
     --root)      check_tree "${2:?--root needs a directory}" && echo "imports ok: $2" ;;
-    "")          root="$(cd "$(dirname "$0")/.." && pwd)"; check_tree "$root" && echo "imports ok: Foundation and Metal only, no package dependencies" ;;
+    "")          root="$(cd "$(dirname "$0")/.." && pwd)"; check_tree "$root" && echo "imports ok: Foundation and Metal (and Darwin in Server/ only), no package dependencies" ;;
     *)           echo "usage: $0 [--root DIR | --self-test]" >&2; exit 2 ;;
 esac

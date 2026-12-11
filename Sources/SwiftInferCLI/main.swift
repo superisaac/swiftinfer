@@ -34,6 +34,11 @@ Usage:
                                     --no-parse-special   treat <|im_start|> and friends in TEXT as ordinary text
                                     --special        write control tokens into the output
                                     --backend        cpu (the default) is the readable reference; metal runs on the GPU
+  swiftinfer serve FILE [--host 127.0.0.1] [--port 8080] [--backend cpu|metal] [--preset smollm2|olmoe]
+                      [--ctx N] [--model-name NAME] [--api-key KEY] [--temp T] [--top-k K] [--top-p P]
+                      [--max-tokens N] [--max-body BYTES] [--log-bodies]
+                                    An OpenAI-compatible HTTP server: GET /v1/models, POST /v1/chat/completions and
+                                    POST /v1/responses, JSON or SSE. Loopback by default; no TLS.
   swiftinfer chat FILE [--preset smollm2|olmoe] [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K]
                       [--top-p P] [--seed S] [--ctx N] [--no-kv-cache]
                                     A conversation on standard input and output: each line is a user message, the reply goes to
@@ -231,6 +236,54 @@ case "generate":
         }
         if isatty(STDOUT_FILENO) != 0 { FileHandle.standardOutput.write(Data("\n".utf8)) }
         FileHandle.standardError.write(Data(report.utf8))
+    } catch {
+        fail("\(error)")
+    }
+
+case "serve":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var path: String?
+    var options = ServeOptions()
+    while let argument = reader.next() {
+        switch argument {
+        case "--host": options.host = reader.value(for: argument)
+        case "--port":
+            let value = reader.integer(for: argument)
+            guard let port = UInt16(exactly: value) else { fail("--port must be between 0 and 65535.") }
+            options.port = port
+        case "--api-key": options.apiKey = reader.value(for: argument)
+        case "--model-name": options.modelName = reader.value(for: argument)
+        case "--preset":
+            let name = reader.value(for: argument)
+            guard let preset = ChatPreset(rawValue: name) else {
+                fail("--preset must be one of \(ChatPreset.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.preset = preset
+        case "--backend":
+            let name = reader.value(for: argument)
+            guard let kind = BackendKind(rawValue: name) else {
+                fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.backend = kind
+        case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--temp": options.sampling.temperature = reader.number(for: argument)
+        case "--top-k":
+            let value = reader.integer(for: argument); options.sampling.topK = value == 0 ? nil : value
+        case "--top-p": options.sampling.topP = reader.number(for: argument)
+        case "--max-tokens": options.maxTokens = reader.integer(for: argument)
+        case "--max-body": options.maximumBody = reader.integer(for: argument)
+        case "--log-bodies": options.logBodies = true
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for serve. Run 'swiftinfer help'.")
+        default:
+            if path != nil { fail("serve takes one file, but got '\(path!)' and '\(argument)'.") }
+            path = argument
+        }
+    }
+    guard let path else { fail("serve needs a GGUF file: swiftinfer serve FILE") }
+    do {
+        let engine = try EngineHost(path: path, backend: options.backend, contextLength: options.contextLength,
+                                    preset: options.preset, modelName: options.modelName, defaultMaxTokens: options.maxTokens)
+        try Server(engine: engine, options: options).run()
     } catch {
         fail("\(error)")
     }
