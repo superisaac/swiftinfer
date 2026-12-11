@@ -53,6 +53,20 @@ struct ParityRandom {
             for _ in 0..<rows * columns { append16(Float16(Float(scale * gaussian())).bitPattern) }
         case .bf16:
             for _ in 0..<rows * columns { append16(UInt16(truncatingIfNeeded: Float(scale * gaussian()).bitPattern >> 16)) }
+        case .q4_0:
+            precondition(columns % 32 == 0, "a Q4_0 row is a whole number of 32-weight blocks")
+            for _ in 0..<rows * columns / 32 {
+                append16(Float16(Float(scale / 8 * (0.5 + uniform()))).bitPattern)
+                for _ in 0..<16 { bytes.append(UInt8(truncatingIfNeeded: Int((uniform() * 256).rounded(.down)))) }
+            }
+        case .q6_K:
+            precondition(columns % 256 == 0, "a Q6_K row is a whole number of 256-weight blocks")
+            for _ in 0..<rows * columns / 256 {
+                for _ in 0..<128 { bytes.append(UInt8(truncatingIfNeeded: Int((uniform() * 256).rounded(.down)))) }   // ql
+                for _ in 0..<64 { bytes.append(UInt8(truncatingIfNeeded: Int((uniform() * 256).rounded(.down)))) }    // qh
+                for _ in 0..<16 { bytes.append(UInt8(bitPattern: Int8(truncatingIfNeeded: 1 + Int((uniform() * 8).rounded(.down))))) }  // scales
+                append16(Float16(Float(scale / 64 * (0.5 + uniform()))).bitPattern)                                  // d
+            }
         case .q8_0:
             precondition(columns % 32 == 0, "a Q8_0 row is a whole number of 32-weight blocks")
             for _ in 0..<rows * columns / 32 {
@@ -385,6 +399,10 @@ public struct KernelParity {
         }
         results.append(try swiglu(count: 1536))
         results.append(try addResidual(count: 576))
+        results.append(try embedRow(type: .q4_0, rows: 100, columns: 576, token: 37))
+        results.append(try gemv(type: .q4_0, rows: 576, columns: 576, offset: 96))
+        results.append(try gemv(type: .q6_K, rows: 1536, columns: 512))
+        results.append(try gemvExperts(type: .q4_0, experts: 4, rowsPerExpert: 64, columns: 128, slot: 2))
         results.append(try moeRouterTopK(expertCount: 64, usedCount: 8))
         results.append(try moeRouterTopK(expertCount: 4, usedCount: 2, renormalize: true, scale: 3))
         for type in [GGMLType.f32, .f16, .bf16, .q8_0] {

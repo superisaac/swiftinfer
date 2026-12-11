@@ -78,9 +78,9 @@ M8 adds three tests and raises the kernel and validation counts:
 - **`MetalModelTests/moeCapturesMatch`** (3 shapes): every capture equals the CPU's, ids exactly, weights within 1e-5.
 - **`MetalModelTests/moeGreedy`** (3 shapes): 32 greedy tokens equal the CPU's.
 - **`MoEGoldenTests/metalGreedy`**: the real OLMoE, 32 tokens on the GPU against the CPU (9 seconds).
-- **Kernel suite:** 36 checks, including two routers (plain and renormalized/scaled), the four expert formats, and the combine.
+- **Kernel suite:** 36 checks at M8, 40 after M9 added Q4_0/Q6_K (two routers, five expert formats, the combine).
 - **Validation twins:** 14 now, and the gate reports 17 violations, all from them and none from a real kernel. The twin text rule allows the router's "only thread 0" guard to stay: its twin goes out of bounds by forging `usedCount`, not by removing that guard.
-- **Shader lint:** 24 kernels, 557 lines, `-Wall -Wextra -Werror`.
+- **Shader lint:** 24 kernels and 557 lines at M8; 28 and 723 after M9.
 
 The full suite is **474 tests in 47 suites**, green on both toolchains.
 

@@ -192,12 +192,12 @@ struct FormatRealDataTests {
         }
     }
 
-    @Test("OLMoE Q4_0: the only tensor without a CPU decoder is the Q6_K output head (update this when M9 adds Q6_K)",
+    @Test("M9 · OLMoE Q4_0: every tensor now has a CPU decoder, including the one Q6_K output head of the mix (C10)",
           .enabled(if: ModelFiles.isAvailable(.olmoeQ4), ModelFiles.hint(.olmoeQ4)))
-    func olmoeQ4Gap() throws {
+    func olmoeQ4Complete() throws {
         let file = try Self.open(.olmoeQ4)
         let missing = file.tensors.filter { !$0.type.hasCPUDecoder }
-        #expect(missing.map(\.name) == ["output.weight"])
-        #expect(missing.map(\.type) == [.q6_K])
+        #expect(missing.isEmpty)
+        #expect(file.tensors.filter { $0.type == .q6_K }.map(\.name) == ["output.weight"])
     }
 }

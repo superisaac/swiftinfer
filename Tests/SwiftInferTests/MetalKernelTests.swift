@@ -38,7 +38,7 @@ struct MetalKernelTests {
         var parity = try KernelParity(context: context)
         parity.tolerance = Self.tight
         let results = try parity.standardSuite()
-        #expect(results.count == 36)
+        #expect(results.count == 40)
         for result in results { expectPass(result) }
         let probes: Set<String> = ["add_one", "read_xor", "bump"]
         #expect(Set(results.map(\.kernel)) == Set(context.library.functionNames).subtracting(probes), "every kernel of the library is checked")
@@ -412,17 +412,17 @@ struct MetalKernelTests {
         let x = try gpu.buffer([Float](repeating: 0, count: 64))
         let y = try gpu.zeros(2)
 
-        let q4 = try gpu.weight([UInt8](repeating: 0, count: 2 * 2 * 18), type: .q4_0, rows: 2, columns: 64)
+        let q4k = try gpu.weight([UInt8](repeating: 0, count: 2 * 2 * 144), type: .q4_K, rows: 2, columns: 256)
         do {
-            try encoder.gemv(q4, x: x, into: y)
-            Issue.record("a Q4_0 matrix has no kernel yet")
+            try encoder.gemv(q4k, x: x, into: y)
+            Issue.record("a Q4_K matrix has no kernel yet")
         } catch let error as MetalError {
             guard case .unsupported(let reason) = error else { Issue.record("wrong error: \(error)"); return }
-            #expect(reason.contains("Q4_0") && reason.contains("M9"), "\(reason)")
+            #expect(reason.contains("Q4_K") && reason.contains("Q5_K"), "\(reason)")
         }
         do {
-            try encoder.embedRow(q4, token: 0, into: x)
-            Issue.record("a Q4_0 table has no kernel yet")
+            try encoder.embedRow(q4k, token: 0, into: x)
+            Issue.record("a Q4_K table has no kernel yet")
         } catch let error as MetalError {
             guard case .unsupported = error else { Issue.record("wrong error: \(error)"); return }
         }
@@ -439,8 +439,8 @@ struct MetalKernelTests {
     @Test("every format that has a kernel says so, and no other does")
     func kernelSupport() {
         let supported = GGMLType.allCases.filter(\.hasGPUKernel)
-        #expect(Set(supported) == [.f32, .f16, .bf16, .q8_0])
-        #expect(GGMLType.q4_0.hasGPUKernel == false)
+        #expect(Set(supported) == [.f32, .f16, .bf16, .q8_0, .q4_0, .q6_K])
+        #expect(GGMLType.q4_K.hasGPUKernel == false)
     }
 
     @Test("the GPU time of a step that was cut into several command buffers is the sum of them, not the time of the last one")

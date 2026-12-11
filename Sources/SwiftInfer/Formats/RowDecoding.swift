@@ -52,7 +52,7 @@ extension GGMLType {
     /// The types that have a CPU decoder. Q6_K and Q4_K arrive with M9.
     public var hasCPUDecoder: Bool {
         switch self {
-        case .f32, .f16, .bf16, .q8_0, .q4_0: return true
+        case .f32, .f16, .bf16, .q8_0, .q4_0, .q6_K: return true
         default: return false
         }
     }
@@ -89,6 +89,34 @@ extension GGMLType {
                     let byte = row[base + 2 + j]
                     output[block * 32 + j] = Float(Int(byte & 0x0F) - 8) * scale          // low nibble: weight j
                     output[block * 32 + j + 16] = Float(Int(byte >> 4) - 8) * scale        // high nibble: weight j + 16
+                }
+            }
+        case .q6_K:
+            // GGML block_q6_K (plan C5): 128 bytes of low nibbles, 64 bytes of high 2-bit halves, 16 int8 scales, one fp16 d.
+            // llama.cpp's dequantize_row_q6_K, line for line: each 128-weight half uses 16 groups of 16 weights.
+            for block in 0..<columns / 256 {
+                let base = block * 210
+                let d = row.halfPrecision(at: base + 208)
+                for half in 0..<2 {
+                    let qlBase = base + half * 64
+                    let qhBase = base + 128 + half * 32
+                    let scBase = base + 192 + half * 8
+                    for l in 0..<32 {
+                        let group = l / 16
+                        let ql0 = Int(row[qlBase + l])
+                        let ql32 = Int(row[qlBase + l + 32])
+                        let qh = Int(row[qhBase + l])
+                        let q1 = ((ql0 & 0x0F) | ((qh & 3) << 4)) - 32
+                        let q2 = ((ql32 & 0x0F) | (((qh >> 2) & 3) << 4)) - 32
+                        let q3 = ((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32
+                        let q4 = ((ql32 >> 4) | (((qh >> 6) & 3) << 4)) - 32
+                        func scale(_ index: Int) -> Float { Float(Int8(bitPattern: row[scBase + index])) }
+                        let offset = block * 256 + half * 128 + l
+                        output[offset + 0] = d * scale(group + 0) * Float(q1)
+                        output[offset + 32] = d * scale(group + 2) * Float(q2)
+                        output[offset + 64] = d * scale(group + 4) * Float(q3)
+                        output[offset + 96] = d * scale(group + 6) * Float(q4)
+                    }
                 }
             }
         default:
@@ -129,6 +157,32 @@ extension GGMLType {
                     sum += Double(Int(byte >> 4) - 8) * Double(x[block * 32 + j + 16])
                 }
                 total += Double(row.halfPrecision(at: base)) * sum
+            }
+        case .q6_K:
+            for block in 0..<columns / 256 {
+                let base = block * 210
+                let d = Double(row.halfPrecision(at: base + 208))
+                for half in 0..<2 {
+                    let qlBase = base + half * 64
+                    let qhBase = base + 128 + half * 32
+                    let scBase = base + 192 + half * 8
+                    for l in 0..<32 {
+                        let group = l / 16
+                        let ql0 = Int(row[qlBase + l])
+                        let ql32 = Int(row[qlBase + l + 32])
+                        let qh = Int(row[qhBase + l])
+                        let q1 = ((ql0 & 0x0F) | (((qh >> 0) & 3) << 4)) - 32
+                        let q2 = ((ql32 & 0x0F) | (((qh >> 2) & 3) << 4)) - 32
+                        let q3 = ((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32
+                        let q4 = ((ql32 >> 4) | (((qh >> 6) & 3) << 4)) - 32
+                        func scale(_ index: Int) -> Double { Double(Int8(bitPattern: row[scBase + index])) }
+                        let offset = block * 256 + half * 128 + l
+                        total += d * (scale(group + 0) * Double(q1) * Double(x[offset + 0])
+                                      + scale(group + 2) * Double(q2) * Double(x[offset + 32])
+                                      + scale(group + 4) * Double(q3) * Double(x[offset + 64])
+                                      + scale(group + 6) * Double(q4) * Double(x[offset + 96]))
+                    }
+                }
             }
         default:
             throw FormatError.unsupported(self)

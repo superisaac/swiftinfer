@@ -53,6 +53,8 @@ Usage:
                                     --ablation prints one cached step against one full recompute at each size instead,
                                     the O(T) versus O(T²) table (M6, plan 7.6).
   swiftinfer metal-info [--quick]   GPU limits, runtime shader compile, memory bandwidth, dispatch cost
+  swiftinfer roofline [--rows N] [--columns N] [--format q8_0|q4_0|f32] [--repetitions N]
+                                    One large GEMV many times, against the streaming-read probe (M9a's measurement)
   swiftinfer shader-source          The Metal source exactly as the library compiles it (used by scripts/check-shaders.sh).
   swiftinfer help                   Show this text
 
@@ -364,6 +366,26 @@ case "shader-source":
     } catch {
         fail("\(error)")
     }
+
+case "roofline":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var options = RooflineOptions()
+    while let argument = reader.next() {
+        switch argument {
+        case "--rows": options.rows = reader.integer(for: argument)
+        case "--columns": options.columns = reader.integer(for: argument)
+        case "--repetitions": options.repetitions = reader.integer(for: argument)
+        case "--format":
+            let name = reader.value(for: argument)
+            guard let type = GGMLType.allCases.first(where: { $0.name.lowercased() == name.lowercased() }) else {
+                fail("--format must be a GGML type name such as q8_0 or q4_0, but got '\(name)'.")
+            }
+            options.format = type
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for roofline. Run 'swiftinfer help'.")
+        default: fail("roofline takes no positional arguments, but got '\(argument)'.")
+        }
+    }
+    do { print(try runRoofline(options: options), terminator: "") } catch { fail("\(error)") }
 
 case "metal-info":
     let options = Set(arguments.dropFirst())

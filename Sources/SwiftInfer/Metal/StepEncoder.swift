@@ -16,7 +16,7 @@ import Metal
 extension GGMLType {
     public var hasGPUKernel: Bool {
         switch self {
-        case .f32, .f16, .bf16, .q8_0: return true
+        case .f32, .f16, .bf16, .q8_0, .q4_0, .q6_K: return true
         default: return false
         }
     }
@@ -28,7 +28,25 @@ extension GGMLType {
         case .f16: return "f16"
         case .bf16: return "bf16"
         case .q8_0: return "q8_0"
+        case .q4_0: return "q4_0"
+        case .q6_K: return "q6_K"
         default: return nil
+        }
+    }
+
+    /// Formats with an embedding-row kernel.
+    var hasEmbedKernel: Bool {
+        switch self {
+        case .f32, .f16, .bf16, .q8_0, .q4_0: return true
+        default: return false
+        }
+    }
+
+    /// Formats with an expert (indirect) GEMV kernel.
+    var hasExpertKernel: Bool {
+        switch self {
+        case .f32, .f16, .bf16, .q8_0, .q4_0: return true
+        default: return false
         }
     }
 }
@@ -46,9 +64,9 @@ struct KernelSet {
         var experts: [GGMLType: MTLComputePipelineState] = [:]
         for type in GGMLType.allCases {
             guard let suffix = type.kernelSuffix else { continue }
-            embed[type] = try context.pipeline("embed_row_" + suffix)
+            if type.hasEmbedKernel { embed[type] = try context.pipeline("embed_row_" + suffix) }
             gemv[type] = try context.pipeline("gemv_" + suffix)
-            experts[type] = try context.pipeline("gemv_" + suffix + "_experts")
+            if type.hasExpertKernel { experts[type] = try context.pipeline("gemv_" + suffix + "_experts") }
         }
         embedPipelines = embed
         gemvPipelines = gemv
@@ -65,7 +83,9 @@ struct KernelSet {
     }
 
     func embed(for type: GGMLType) throws -> MTLComputePipelineState {
-        guard let pipeline = embedPipelines[type] else { throw MetalError.unsupported(Self.unsupportedMessage(type)) }
+        guard let pipeline = embedPipelines[type] else {
+            throw MetalError.unsupported("\(type.name) has no embedding-row kernel; Q6_K is an output-head format here")
+        }
         return pipeline
     }
 
@@ -80,7 +100,7 @@ struct KernelSet {
     }
 
     static func unsupportedMessage(_ type: GGMLType) -> String {
-        "the Metal backend has no kernel for \(type.name) weights; it reads F32, F16, BF16 and Q8_0 (Q4_0 and the K-quants arrive with M9)"
+        "the Metal backend has no kernel for \(type.name) weights; it reads F32, F16, BF16, Q8_0, Q4_0 and Q6_K (Q4_K and Q5_K are the M9 stretch)"
     }
 }
 

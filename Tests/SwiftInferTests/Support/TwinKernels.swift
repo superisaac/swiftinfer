@@ -480,7 +480,8 @@ enum TwinCases {
         "embed_row_f16": "embed_row_f32", "embed_row_bf16": "embed_row_f32",
         "gemv_f16": "gemv_f32", "gemv_bf16": "gemv_f32",
         "gemv_f32_experts": "gemv_q8_0_experts", "gemv_f16_experts": "gemv_q8_0_experts",
-        "gemv_bf16_experts": "gemv_q8_0_experts",
+        "gemv_bf16_experts": "gemv_q8_0_experts", "gemv_q4_0_experts": "gemv_q8_0_experts",
+        "gemv_q4_0": "gemv_q8_0", "gemv_q6_K": "gemv_q8_0", "embed_row_q4_0": "embed_row_q8_0",
     ]
 
     /// What rope_norm (adjacent features) or rope_neox (features half a head apart) must give on the shape of `ropeLaunch`.

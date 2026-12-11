@@ -62,6 +62,10 @@ public final class MetalModel: DecoderBackend {
     /// - Parameter layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
     public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor) throws {
         let config = weights.config
+        guard weights.tokenEmbedding.type.hasEmbedKernel else {
+            throw MetalError.unsupported(
+                "tensor token_embd.weight: the Metal backend has no embedding-row kernel for \(weights.tokenEmbedding.type.name)")
+        }
         guard capacity <= StepEncoder.maximumContext else {
             throw MetalError.unsupported(
                 "a context of \(capacity) positions is longer than the \(StepEncoder.maximumContext) that the attention kernel runs, with the scores of a head in threadgroup memory (the online softmax of P019 would lift the limit)")
@@ -88,8 +92,11 @@ public final class MetalModel: DecoderBackend {
             }
             let moe: (router: WeightBinding, gateExperts: WeightBinding, upExperts: WeightBinding, downExperts: WeightBinding)? =
                 try layer.moe.map {
-                    (router: try bound($0.router), gateExperts: try bound($0.gateExperts),
-                     upExperts: try bound($0.upExperts), downExperts: try bound($0.downExperts))
+                    for tensor in [$0.gateExperts, $0.upExperts, $0.downExperts] where !tensor.type.hasExpertKernel {
+                        throw MetalError.unsupported("the Metal backend has no expert kernel for \(tensor.type.name) weights")
+                    }
+                    return (router: try bound($0.router), gateExperts: try bound($0.gateExperts),
+                            upExperts: try bound($0.upExperts), downExperts: try bound($0.downExperts))
                 }
             boundLayers.append(BoundLayer(
                 attentionNorm: try norm(prefix + "attn_norm.weight"), query: try bound(layer.query), key: try bound(layer.key),

@@ -363,25 +363,16 @@ struct MetalModelTests {
                 return "another error: \(error)"
             }
         }
-        let q4 = TinyModelSpec(matrixType: .q4_0)
-        let everything = try #require(refusal(try TinyModel(q4).weights()), "a Q4_0 model must be refused")
-        #expect(everything.contains("blk.0.") && everything.contains("Q4_0") && everything.contains("M9"), "\(everything)")
-
-        // One tensor of another format, in an otherwise runnable model: each of these is found and named.
-        let spec = TinyModelSpec()
-        let tiny = TinyModel(spec)
-        for name in ["token_embd.weight", "output.weight", "blk.1.ffn_down.weight", "blk.0.attn_v.weight"] {
-            let tensor = try #require(tiny.builder.tensors.first { $0.name == name })
-            let count = tensor.dims.reduce(1) { $0 * Int($1) }
-            let file = try tiny.file { builder in
-                builder.editTensor(name) {
-                    $0.typeID = GGMLType.q4_0.rawValue
-                    $0.data = QuantReference.encodeQ4_0([Float](repeating: 0.25, count: count)).bytes
-                }
+        // M9: Q4_0 has kernels now; a Q6_K embedding does not, and is refused by name when the model is built.
+        let text = TinyModelSpec(embedding: 256, vocabulary: 40)
+        let withQ6Embedding = try TinyModel(text).file { builder in
+            builder.editTensor("token_embd.weight") {
+                $0.typeID = GGMLType.q6_K.rawValue
+                $0.data = [UInt8](repeating: 0, count: 40 * 210)
             }
-            let reason = refusal(try ModelWeights(file: file))
-            #expect(reason?.contains(name) == true && reason?.contains("Q4_0") == true, "\(name): \(reason ?? "accepted")")
         }
+        let everything = try #require(refusal(try ModelWeights(file: withQ6Embedding)), "a Q6_K embedding must be refused")
+        #expect(everything.contains("token_embd.weight") && everything.contains("Q6_K"), "\(everything)")
     }
 
     @Test("a context longer than the attention kernel can hold is refused with the reason, a context of 4,096 is accepted, and zero is invalid")

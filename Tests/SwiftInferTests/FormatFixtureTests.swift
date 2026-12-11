@@ -173,7 +173,7 @@ struct FormatFixtureTests {
 
     @Test("a row of the wrong size, a bad column count and an undecodable type are typed errors")
     func errors() throws {
-        #expect(throws: FormatError.unsupported(.q6_K)) { try GGMLType.q6_K.dequantize(row: [UInt8](repeating: 0, count: 210), columns: 256) }
+        #expect(throws: FormatError.unsupported(.q4_K)) { try GGMLType.q4_K.dequantize(row: [UInt8](repeating: 0, count: 144), columns: 256) }
         #expect(throws: FormatError.unsupported(.q4_K)) { try GGMLType.q4_K.dot(row: [], columns: 256, with: []) }
         #expect(throws: FormatError.wrongRowSize(type: .q8_0, columns: 32, expected: 34, actual: 33)) {
             try GGMLType.q8_0.dequantize(row: [UInt8](repeating: 0, count: 33), columns: 32)
@@ -184,9 +184,9 @@ struct FormatFixtureTests {
         #expect(throws: FormatError.lengthMismatch(what: "the vector", expected: 32, actual: 31)) {
             try GGMLType.q4_0.dot(row: Self.q4Block, columns: 32, with: [Float](repeating: 0, count: 31))
         }
-        for error in [FormatError.unsupported(.q6_K), .wrongRowSize(type: .q8_0, columns: 33, expected: nil, actual: 34)] {
+        for error in [FormatError.unsupported(.q4_K), .wrongRowSize(type: .q8_0, columns: 33, expected: nil, actual: 34)] {
             #expect(!error.description.isEmpty)
         }
-        #expect(GGMLType.allCases.filter(\.hasCPUDecoder) == [.f32, .f16, .q4_0, .q8_0, .bf16])
+        #expect(GGMLType.allCases.filter(\.hasCPUDecoder) == [.f32, .f16, .q4_0, .q8_0, .q6_K, .bf16])
     }
 }

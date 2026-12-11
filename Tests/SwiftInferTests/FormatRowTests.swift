@@ -80,14 +80,14 @@ struct FormatRowTests {
 
     @Test("a tensor whose type has no CPU decoder is refused with a typed error, not decoded wrongly")
     func undecodableTensor() throws {
-        var spec = TensorSpec("output.weight", dims: [256, 2], type: .q6_K)
-        spec.data = [UInt8](repeating: 0, count: 2 * 210)
+        var spec = TensorSpec("output.weight", dims: [256, 2], type: .q4_K)
+        spec.data = [UInt8](repeating: 0, count: 2 * 144)
         var builder = GGUFBuilder()
         builder.metadata = [.value("general.architecture", .string("test"))]
         builder.tensors = [spec]
         let file = try TestFiles.parse(builder.build().bytes)
         let tensor = try #require(file.tensor(named: "output.weight"))
-        #expect(throws: FormatError.unsupported(.q6_K)) { try file.dequantizeRow(1, of: tensor) }
-        #expect(throws: FormatError.unsupported(.q6_K)) { try file.dot(row: 0, of: tensor, with: [Float](repeating: 0, count: 256)) }
+        #expect(throws: FormatError.unsupported(.q4_K)) { try file.dequantizeRow(1, of: tensor) }
+        #expect(throws: FormatError.unsupported(.q4_K)) { try file.dot(row: 0, of: tensor, with: [Float](repeating: 0, count: 256)) }
     }
 }

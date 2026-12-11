@@ -145,14 +145,24 @@ kernel void gemv_q8_0_experts(device const uchar *weights [[buffer(0)]],
     uint row = group * GEMV_ROWS_PER_GROUP + simdIndex;
     if (row >= rows) return;
     uint blocks = columns / Q8_0_BLOCK_WEIGHTS;
-    ulong base = ulong(ids[slot]) * slabBytes;
-    device const uchar *line = weights + base + ulong(row) * blocks * Q8_0_BLOCK_BYTES;
+    ulong weightBase = ulong(ids[slot]) * slabBytes;
+    device const uchar *line = weights + weightBase + ulong(row) * blocks * Q8_0_BLOCK_BYTES;
     float sum = 0.0f;
-    for (uint b = 0; b < blocks; ++b) {
-        device const uchar *block = line + ulong(b) * Q8_0_BLOCK_BYTES;
+    uint full = columns & ~127u;
+    for (uint base = 0; base < full; base += 128) {
+        uint blockIndex = (base >> 5) + (lane >> 3);
+        uint laneByte = lane & 7;
+        device const uchar *block = line + ulong(blockIndex) * Q8_0_BLOCK_BYTES;
         float scale = float(*reinterpret_cast<device const half *>(block));
-        float quant = float(*reinterpret_cast<device const char *>(block + 2 + lane));
-        sum += scale * quant * x[b * Q8_0_BLOCK_WEIGHTS + lane];
+        char4 quant = *reinterpret_cast<device const char4 *>(block + 2 + laneByte * 4);
+        float4 v = *reinterpret_cast<device const float4 *>(x + base + lane * 4);
+        sum += scale * (float(quant.x) * v.x + float(quant.y) * v.y + float(quant.z) * v.z + float(quant.w) * v.w);
+    }
+    for (uint c = full + lane; c < columns; c += 32) {
+        device const uchar *block = line + ulong(c >> 5) * Q8_0_BLOCK_BYTES;
+        float scale = float(*reinterpret_cast<device const half *>(block));
+        float quant = float(*reinterpret_cast<device const char *>(block + 2 + (c & 31)));
+        sum += scale * quant * x[c];
     }
     sum = simd_sum(sum);
     if (lane == 0) y[row] = sum;
