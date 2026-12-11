@@ -33,7 +33,7 @@ scripts/fetch-models.sh get smollm2-135m-q8   # 138 MiB, size and SHA-256 verifi
 scripts/test.sh                               # import checks, then 481 tests in 50 suites
 ```
 
-On this machine that walkthrough was run from a fresh clone: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed 467 tests (the tests that need the large OLMoE files skip with a visible message until those files are fetched).
+On this machine that walkthrough was run from a fresh clone: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed **481 tests in 50 suites** (the tests that need the large OLMoE files skip with a visible message until those files are fetched). The same clone then served the HTTP endpoints, and the optional OpenAI SDK smoke test passed.
 
 The optional MoE models and the other commands:
 

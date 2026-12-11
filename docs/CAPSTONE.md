@@ -107,7 +107,7 @@ scripts/test.sh --validate          # the Metal tests under validation and the g
 /tmp/sdk/bin/python scripts/sdk-smoke/smoke.py --base-url http://127.0.0.1:8080/v1   # optional, with openai installed
 ```
 
-**Fresh-clone walkthrough (run on this machine before the server).** The repository was cloned to a new directory; `scripts/fetch-models.sh get smollm2-135m-q8` downloaded and verified 144,811,360 bytes; `swift build -c release` finished in under 20 s; both backends wrote **byte-identical text** (the diff was empty); `swiftinfer check` passed all **40** kernel checks; `scripts/test.sh` passed **467 tests in 48 suites** with the large-model tests skipped by their visible messages; the current suite, which includes the server, is **481 tests in 50 suites**. That is M10's exit criterion.
+**Fresh-clone walkthrough (run on this machine after M12).** The repository was cloned to a new directory; `scripts/fetch-models.sh get smollm2-135m-q8` downloaded and verified 144,811,360 bytes; `swift build -c release` finished in 19.8 s; both backends wrote **byte-identical text** (the diff was empty); `swiftinfer check` passed all **40** kernel checks; `scripts/test.sh` passed **481 tests in 50 suites**, with the large-model tests skipping visibly; `serve` answered `/v1/models` and the optional OpenAI Python SDK smoke test passed. That is M10's exit criterion, with the M11/M12 server included.
 
 To reproduce the larger numbers, fetch `olmoe-q8`/`olmoe-q4` and run `bench`; the tests and goldens need no Python, no llama.cpp and no network.
 
