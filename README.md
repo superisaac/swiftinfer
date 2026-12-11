@@ -30,7 +30,7 @@ scripts/fetch-models.sh get smollm2-135m-q8   # 138 MiB, size and SHA-256 verifi
 .build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "Once upon a time" --max-tokens 32 --backend metal
 
-scripts/test.sh                               # import checks, then 467 tests in 48 suites
+scripts/test.sh                               # import checks, then 481 tests in 50 suites
 ```
 
 On this machine that walkthrough was run from a fresh clone: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed 467 tests (the tests that need the large OLMoE files skip with a visible message until those files are fetched).
@@ -55,7 +55,7 @@ scripts/fetch-models.sh headers olmoe-q8 olmoe-q4   # only the 2 MiB headers, fo
 .build/release/swiftinfer shader-source
 ```
 
-`generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped, modeled cache reads) to standard error, so the output is a pipeline. `chat` reads one user message per line from standard input, writes replies to standard output, and a per-turn report (tokens reused and prefilled) to standard error; `/exit` quits and `/reset` forgets the conversation and the cache. `--no-kv-cache` is the ablation; `--trace-moe` prints every layer's selected experts, their weights, and an expert-usage histogram.
+`serve` exposes the same engine over HTTP: `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/responses`, each JSON or SSE, loopback by default, optional `--api-key`, no TLS. It is a local development server, not a hardened one; `scripts/sdk-smoke/` checks it with the official OpenAI Python SDK. `generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped, modeled cache reads) to standard error, so the output is a pipeline. `chat` reads one user message per line from standard input, writes replies to standard output, and a per-turn report (tokens reused and prefilled) to standard error; `/exit` quits and `/reset` forgets the conversation and the cache. `--no-kv-cache` is the ablation; `--trace-moe` prints every layer's selected experts, their weights, and an expert-usage histogram.
 
 ## Measured on this machine
 
@@ -103,8 +103,10 @@ One chapter per milestone, each tracing one token through the code and the decis
 | [`07-mixture-of-experts`](docs/guide/07-mixture-of-experts.md) | Routing, expert slabs, QK-norm, `--trace-moe`, OLMoE goldens |
 | [`08-mixture-of-experts-on-metal`](docs/guide/08-mixture-of-experts-on-metal.md) | Router/expert/combine kernels, capture parity, throughput |
 | [`09-quantization-and-roofline`](docs/guide/09-quantization-and-roofline.md) | Q4_0/Q6_K, the GEMV roofline, predictions and the missed target |
+| [`10-http-server`](docs/guide/10-http-server.md) | Sockets, HTTP/1.1, the parameter policy, Chat Completions, SSE, stop strings |
+| [`11-responses-api`](docs/guide/11-responses-api.md) | The Responses object, its nine-event stream, statelessness |
 | [`CAPSTONE.md`](docs/CAPSTONE.md) | The capstone report: what was built, what was measured, what is not |
 
 ## Limitations
 
-The engine is an educational baseline, not a production runtime. The capstone report lists the limitations in full; the short list: the GEMV is below the memory roofline; the CPU is an oracle (7 to 30 tokens/s); the Metal context is limited to 4,096 positions by the attention kernel; there is no batching, continuous batching or speculative decoding, and prefill runs at decode speed; Q4_0 is not faster than Q8_0 on this kernel; the MoE on Metal reaches 40% of its ceiling; Q4_K/Q5_K, `qwen2`/`qwen3moe`, an F16 KV cache, fused kernels, `MTLBinaryArchive`, and the `xctrace` cross-check are not built; the OpenAI-compatible server (M11/M12 in the plan) is an extension that is **not** built; and no comparison with llama.cpp promises bit equality — the criteria are ranks and gaps against a measured noise floor.
+The engine is an educational baseline, not a production runtime. The capstone report lists the limitations in full; the short list: the GEMV is below the memory roofline; the CPU is an oracle (7 to 30 tokens/s); the Metal context is limited to 4,096 positions by the attention kernel; there is no batching, continuous batching or speculative decoding, and prefill runs at decode speed; Q4_0 is not faster than Q8_0 on this kernel; the MoE on Metal reaches 40% of its ceiling; Q4_K/Q5_K, `qwen2`/`qwen3moe`, an F16 KV cache, fused kernels, `MTLBinaryArchive`, and the `xctrace` cross-check are not built; the OpenAI-compatible server is a local development server (one request at a time, no TLS, no keep-alive, no hardened parser); and no comparison with llama.cpp promises bit equality — the criteria are ranks and gaps against a measured noise floor.

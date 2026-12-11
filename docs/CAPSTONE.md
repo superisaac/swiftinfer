@@ -2,7 +2,7 @@
 
 This is the end-of-project report for SwiftInfer, in the spirit of the course's capstone ([P047]): what was built, how it was shown to work, what it measured, and what it does not do. The plan and its milestone-by-milestone results are in [`docs/plans/initiative.md`](plans/initiative.md); the chapters in [`docs/guide/`](guide/) trace one token through the code.
 
-**Status:** M0 to M10 of the plan are done. M11 and M12 (an OpenAI-compatible HTTP server) are an extension and are **not built**. The evaluation criteria of section 1 of the plan are met: SmolLM2 Q8_0 and OLMoE-1B-7B Q8_0 run end to end on Metal from a fresh clone and produce coherent text; the KV cache is on by default and measured; MoE routing is observable and exact against the CPU; there are no dependencies; every kernel has a CPU oracle and a parity test.
+**Status:** M0 to M12 of the plan are done, including the OpenAI-compatible HTTP server extension. It is a local development server, not a hardened service. The evaluation criteria of section 1 of the plan are met: SmolLM2 Q8_0 and OLMoE-1B-7B Q8_0 run end to end on Metal from a fresh clone and produce coherent text; the KV cache is on by default and measured; MoE routing is observable and exact against the CPU; there are no dependencies; every kernel has a CPU oracle and a parity test.
 
 ## 1. What was built
 
@@ -15,6 +15,7 @@ This is the end-of-project report for SwiftInfer, in the spirit of the course's 
 | Metal backend | 28 runtime-compiled kernels, one command buffer per token, indirect expert GEMVs, captures | `Metal/`, `Shaders/` |
 | Session and commands | Prefill/decode, sampling, prefix reuse, `chat`, `generate`, `bench`, ablation, `roofline`, `check`, `inspect`, `tokenize` | `Session/`, `SwiftInferCLI/` |
 | Verification tools | Kernel parity, model capture parity, validation twins and the gate, shader lint, golden generators | `Metal/`, `Tests/`, `scripts/` |
+| HTTP server | BSD sockets, incremental HTTP/1.1 parser, SSE, Chat Completions and Responses, parameter policy, one engine behind a lock | `Server/`, `scripts/sdk-smoke/` |
 
 No package dependencies: Foundation and Metal only. `scripts/check-imports.sh` fails on anything else.
 
@@ -34,7 +35,7 @@ Each milestone layered its evidence; a higher layer does not replace a lower one
 
 **Metal validation.** A kernel that goes out of bounds usually completes without an error. `scripts/test.sh --validate` runs the Metal tests under API and shader validation, and a gate scans the log. It fails when a deliberate out-of-bounds **twin** is not reported, when a report names a real kernel, when validation banners are missing, or when too few twins run. There are 14 twins; the last run reported **17 violations, all from twins, none from a real kernel**.
 
-**Tests.** The full suite is **467 tests in 48 suites**, green on both supported toolchains (Xcode 27.2, Swift 6.4.2, and the Command Line Tools, Swift 6.4), with the library and tests built with warnings as errors. The suite is 25 to 35 seconds on this machine with SmolLM2 present; the OLMoE suites add about ten seconds when the big files are there. `scripts/check-shaders.sh` compiles 28 kernels / 723 lines with `-Wall -Wextra -Werror`.
+**Tests.** The full suite is **481 tests in 50 suites**, green on both supported toolchains (Xcode 27.2, Swift 6.4.2, and the Command Line Tools, Swift 6.4), with the library and tests built with warnings as errors. The suite is 25 to 35 seconds on this machine with SmolLM2 present; the OLMoE suites add about ten seconds when the big files are there. `scripts/check-shaders.sh` compiles 28 kernels / 723 lines with `-Wall -Wextra -Werror`.
 
 **Planted bugs.** The milestones record the deliberate faults: 63 in the tokenizer, 131 in the CPU model (125 caught by a named failure, 5 by a crash, 1 equivalent), 23 in the formats, and 2 in the Metal offsets. The point is the same each time: a test that has never failed has not been shown to work.
 
@@ -102,9 +103,11 @@ scripts/fetch-models.sh get smollm2-135m-q8
 scripts/test.sh
 scripts/check-shaders.sh            # with Xcode's Metal Toolchain
 scripts/test.sh --validate          # the Metal tests under validation and the gate
+.build/release/swiftinfer serve models/SmolLM2-135M-Instruct-Q8_0.gguf --port 8080 --backend metal
+/tmp/sdk/bin/python scripts/sdk-smoke/smoke.py --base-url http://127.0.0.1:8080/v1   # optional, with openai installed
 ```
 
-**Fresh-clone walkthrough (run on this machine).** The repository was cloned to a new directory; `scripts/fetch-models.sh get smollm2-135m-q8` downloaded and verified 144,811,360 bytes; `swift build -c release` finished in under 20 s; both backends wrote **byte-identical text** (the diff was empty); `swiftinfer check` passed all **40** kernel checks; `scripts/test.sh` passed **467 tests in 48 suites** with the large-model tests skipped by their visible messages. That is M10's exit criterion.
+**Fresh-clone walkthrough (run on this machine before the server).** The repository was cloned to a new directory; `scripts/fetch-models.sh get smollm2-135m-q8` downloaded and verified 144,811,360 bytes; `swift build -c release` finished in under 20 s; both backends wrote **byte-identical text** (the diff was empty); `swiftinfer check` passed all **40** kernel checks; `scripts/test.sh` passed **467 tests in 48 suites** with the large-model tests skipped by their visible messages; the current suite, which includes the server, is **481 tests in 50 suites**. That is M10's exit criterion.
 
 To reproduce the larger numbers, fetch `olmoe-q8`/`olmoe-q4` and run `bench`; the tests and goldens need no Python, no llama.cpp and no network.
 
@@ -118,7 +121,7 @@ To reproduce the larger numbers, fetch `olmoe-q8`/`olmoe-q4` and run `bench`; th
 6. **The MoE is not optimized.** It reaches 40% of its ceiling; there is no expert cache, grouped gating or token-grouped prefill. Prefill of a large MoE prompt touches nearly every expert and loses the sparsity benefit.
 7. **Format breadth stops at F32/F16/BF16/Q8_0/Q4_0/Q6_K.** Q4_K/Q5_K and the `qwen2`/`qwen3moe` architectures are not built; Q6_K has a GEMV kernel only (an output-head format), and a Q6_K embedding is refused.
 8. **The optional M9 parts are not built:** F16 KV cache, fused RMSNorm+GEMV, batched GEMM prefill, `MTLBinaryArchive`, and the `xctrace` cross-check.
-9. **The server (M11/M12) is not built.** There is no HTTP API, no OpenAI compatibility, no tool calling, no TLS and no authentication. Those are plan extensions after the cut line.
+9. **The HTTP server is a local development server.** It serves one request at a time, has no TLS, no keep-alive or pipelining, no rate limits, and an optional bearer key only; the hand-written parser is tested but not hardened. Tool calling, structured outputs, reasoning and non-text input are refused with a 400.
 10. **Parity with llama.cpp is rank- and gap-based, not bit equality.** llama.cpp quantizes activations (C11) and differs from itself by up to 1.07 logits across its own configurations; the tolerances are the measured noise floors.
 11. **The tokenizer's Unicode table differs from llama.cpp's** (Swift 17.0 against llama.cpp 15.1): 9,039 scalars are classified differently, which changes 93 of 198,858 probed SmolLM2 texts and none for OLMoE. It is recorded with an example and a test.
 12. **The chat templates are hard-coded presets** for the two models, checked against jinja2-rendered goldens; there is no Jinja at runtime, so a different model with a different template needs a new preset and a new golden.
@@ -129,7 +132,7 @@ To reproduce the larger numbers, fetch `olmoe-q8`/`olmoe-q4` and run `bench`; th
 
 - Build the M9 third step (multiple rows per simdgroup) and profile with `xctrace`; the roofline miss is the clearest open measurement.
 - The optional M9 items: Q4_K/Q5_K, F16 KV, fused RMSNorm+GEMV, batched prefill.
-- The M11/M12 extension: `swiftinfer serve`, Chat Completions and Responses with SSE, prefix reuse and `cached_tokens`, tested against the OpenAI SDK in a throwaway venv.
+- The optional stateful Responses stretch (`previous_response_id`, `GET /v1/responses/{id}`) and the SDK shape diff against `llama-server`.
 
 Nothing in the engine needs to change for those; the plan says where each one attaches.
 
