@@ -1,45 +1,110 @@
 # SwiftInfer
 
-An educational LLM inference engine in Swift and Metal. It loads GGUF files, keeps a KV cache and supports Mixture-of-Experts layers. The code is meant to be read: plain loops for the CPU reference, small Metal kernels next to it, and **no third-party dependencies** (Foundation and Metal only).
+An educational LLM inference engine in Swift and Metal. It loads **GGUF** files directly, keeps a **KV cache**, runs a dense model and a **mixture-of-experts** model, on a readable CPU oracle and on GPU kernels that are held to it. Foundation and Metal only: **no package dependencies**.
 
-The plan, the milestone list and the progress tracker are in [`docs/plans/initiative.md`](docs/plans/initiative.md). One short chapter per milestone is in [`docs/guide/`](docs/guide/). The design follows the [Inference School](vendors/inference-school/README.md) course, included as a submodule.
+- **Models:** SmolLM2-135M-Instruct (dense `llama`, Q8_0) and OLMoE-1B-7B-0924-Instruct (MoE `olmoe`, 64 experts top-8, Q8_0 and Q4_0/Q6_K).
+- **Backends:** `--backend cpu` (the oracle, Double accumulation) and `--backend metal` (weights memory-mapped, one command buffer per token).
+- **Features:** tokenizer (byte-level BPE), prefill/decode, seeded sampling, prefix reuse, `chat` with the models' own templates, KV-cache ablation, MoE routing trace, kernel and whole-model parity checks, a roofline command, and Metal validation/twin gates.
+
+The plan, design decisions, milestone results and limitations are in [`docs/plans/initiative.md`](docs/plans/initiative.md). The capstone report (measurements, methodology, explicit limitations) is [`docs/CAPSTONE.md`](docs/CAPSTONE.md).
 
 ## Requirements
 
-An Apple Silicon Mac with macOS 15 or later and a Swift 6.2 or newer toolchain. The Command Line Tools are enough; Xcode is not needed. With Xcode and its Metal Toolchain, `scripts/check-shaders.sh` can also lint the shaders offline; without them it says it skipped.
+An Apple Silicon Mac with macOS 15 or later and a Swift 6.2 or newer toolchain. The **Command Line Tools are enough**; Xcode is not required. With Xcode and its Metal Toolchain, `scripts/check-shaders.sh` can also lint the shaders offline; without them it prints `SKIPPED` and exits 0.
 
-## Build, run, test
+No dependencies, and nothing outside this repository is needed to build or run. The [Inference School](vendors/inference-school/README.md) submodule is study material for the docs; the code and tests do not read it.
+
+## Fresh clone: from nothing to text
 
 ```sh
-swift build -c release                     # release builds, whenever you care about speed
-.build/release/swiftinfer help
-.build/release/swiftinfer metal-info       # GPU limits, runtime shader compile, bandwidth, dispatch cost
-scripts/fetch-models.sh get smollm2-135m-q8                              # 138 MiB, size and SHA-256 verified
-.build/release/swiftinfer inspect models/SmolLM2-135M-Instruct-Q8_0.gguf # what a GGUF file says about itself
-.build/release/swiftinfer tokenize models/SmolLM2-135M-Instruct-Q8_0.gguf "Hello, world!"  # token IDs, one per line
-.build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf --prompt "Once upon a time" --max-tokens 32  # the CPU model, about 30 tokens per second
-.build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf --prompt "Once upon a time" --max-tokens 32 --backend metal  # the same text from the GPU, roughly 250 to 290 tokens per second
-.build/release/swiftinfer check            # every Metal kernel against its CPU function, on random data (no model file needed)
-.build/release/swiftinfer check models/SmolLM2-135M-Instruct-Q8_0.gguf   # and the real model on both backends, capture by capture
-.build/release/swiftinfer generate models/olmoe-1b-7b-0924-instruct-q8_0.gguf --prompt "The capital of France is" --max-tokens 8  # the MoE model (6.9 GiB): about 7 tokens/s on the CPU
-.build/release/swiftinfer generate models/olmoe-1b-7b-0924-instruct-q8_0.gguf --prompt "The capital of France is" --max-tokens 8 --backend metal  # ~117 tokens/s, the same text
-.build/release/swiftinfer generate models/olmoe-1b-7b-0924-instruct-q4_0.gguf --prompt "The capital of France is" --max-tokens 8 --backend metal  # the 3.66 GiB Q4_0/Q6_K file, ~120 tokens/s
-.build/release/swiftinfer generate models/olmoe-1b-7b-0924-instruct-q8_0.gguf --prompt "The capital of France is" --max-tokens 2 --trace-moe  # every layer's 8 of 64 experts, and a histogram
-.build/release/swiftinfer chat models/SmolLM2-135M-Instruct-Q8_0.gguf    # a conversation: replies on stdout, per-turn reuse report on stderr
-.build/release/swiftinfer bench models/SmolLM2-135M-Instruct-Q8_0.gguf   # prefill and decode speed next to the modeled memory ceiling
-.build/release/swiftinfer roofline --format q8_0 --rows 49152 --columns 576  # one large GEMV against the streaming-read probe
-.build/release/swiftinfer bench models/SmolLM2-135M-Instruct-Q8_0.gguf --ablation   # one cached step against one full recompute, at T = 64, 256, 1024
-scripts/test.sh                            # import allow-list check, then the unit tests
-scripts/test.sh --validate                 # the Metal tests again under Metal's validation layers, then the gate that scans their output
-scripts/check-shaders.sh                   # offline lint of the shaders (needs Xcode's Metal Toolchain; says so when it skips)
+git clone <this repository> swiftinfer
+cd swiftinfer
+git submodule update --init --recursive       # optional: the course the chapters cite
+
+swift build -c release
+scripts/fetch-models.sh get smollm2-135m-q8   # 138 MiB, size and SHA-256 verified
+
+# The CPU oracle, then the same text from the GPU.
+.build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
+  --prompt "Once upon a time" --max-tokens 32
+.build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
+  --prompt "Once upon a time" --max-tokens 32 --backend metal
+
+scripts/test.sh                               # import checks, then 467 tests in 48 suites
 ```
 
-Two architectures are supported: the dense `llama` (SmolLM2) and the mixture-of-experts `olmoe` (OLMoE-1B-7B, 64 experts of which each token uses 8), both on the CPU oracle and on Metal. The MoE model is the cut line: on Metal, `bench` measures about 84 tokens/s, 29% of its 287 tokens/s memory ceiling, with routing ids exactly the CPU's. `--trace-moe` prints every layer's selected experts and weights and an expert-usage histogram. `generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped) to standard error. `--temp`, `--top-k`, `--top-p` and `--seed` switch from greedy decoding to seeded sampling; `--no-kv-cache` recomputes the whole prefix at every step, which is the ablation; `swiftinfer help` lists the rest. `chat` renders each model's own conversation template, keeps the conversation between turns, and uses the KV cache of the previous turn: the second turn's report shows how many prompt tokens it reused. There are two backends. `--backend cpu`, the default, is the readable reference. `--backend metal` runs the same model on the GPU: the weights stay in the memory-mapped file, a whole token is one command buffer, and the tests require the same text as the CPU backend. It is a baseline: `bench` measures about a tenth of what the memory bandwidth would allow, and says so in its report.
+On this machine that walkthrough was run from a fresh clone: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed 467 tests (the tests that need the large OLMoE files skip with a visible message until those files are fetched).
 
-`scripts/test.sh` rather than `swift test`: without Xcode, Swift Testing needs an extra compiler flag, and the script adds it. It also checks that the sources import only Foundation and Metal and that `Package.swift` declares no dependencies. With `--validate` it runs the Metal tests with Metal's API and shader validation turned on. Validation reports an out-of-bounds access only as a line of output, and the tests still pass, so the script scans the output, and it also fails when a deliberately broken kernel is *not* reported.
+The optional MoE models and the other commands:
 
-Model weights are never committed (`models/` and `*.gguf` are git-ignored). `scripts/fetch-models.sh list` shows the pinned files. `scripts/fetch-models.sh get olmoe-q8` fetches the 6.9 GiB MoE model and `get olmoe-q4` the 3.66 GiB Q4_0/Q6_K one (both resume after a dropped stream); the M7 tests that run it skip with a visible message without it. Tests that need a model file are skipped, with a visible message, until it has been fetched; `scripts/fetch-models.sh headers olmoe-q8 olmoe-q4` fetches only the 2 MiB headers of the two large OLMoE files, which is all the M1 tests, the OLMoE checks of M2 (the first rows of their embedding matrix lie inside those 2 MiB) and the OLMoE checks of M3 (a tokenizer lives in the metadata) need. The SmolLM2 checks of M2 need the complete file, and so do the M4 checks that run the model.
+```sh
+scripts/fetch-models.sh get olmoe-q8      # 6.9 GiB
+scripts/fetch-models.sh get olmoe-q4      # 3.66 GiB (Q4_0 matrices, Q6_K head)
+scripts/fetch-models.sh headers olmoe-q8 olmoe-q4   # only the 2 MiB headers, for the metadata/tokenizer tests
 
-Some tokenizer tests compare this code with `llama-tokenize`, the reference implementation's tool (`brew install llama.cpp`). It is a development tool only, nothing in the build or the program needs it, and those tests are skipped with a visible message when it is not installed.
+.build/release/swiftinfer inspect models/SmolLM2-135M-Instruct-Q8_0.gguf [--tensors] [--metadata]
+.build/release/swiftinfer tokenize models/SmolLM2-135M-Instruct-Q8_0.gguf "Hello, world!" [--ids] [--info]
+.build/release/swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu|metal]
+            [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe]
+.build/release/swiftinfer chat FILE [--preset smollm2|olmoe] [--max-tokens N] [--ctx N] [--backend cpu|metal]
+.build/release/swiftinfer bench FILE [--tokens N] [--backend cpu|metal] [--ctx N]
+            [--kv-layout headMajor|tokenMajor] [--ablation] [--ablation-sizes 64,256,1024]
+.build/release/swiftinfer check [FILE] [--prompt TEXT] [--tokens N]
+.build/release/swiftinfer roofline [--rows N] [--columns N] [--format q8_0|q4_0|f32]
+.build/release/swiftinfer metal-info [--quick]
+.build/release/swiftinfer shader-source
+```
 
-The tests that compare the model with llama.cpp read a small committed file (`Tests/SwiftInferTests/Fixtures/generation-goldens.json`), so they need neither llama.cpp nor Python. `scripts/gen-generation-goldens.py` regenerates that file with `llama-tokenize`, `llama-debug` and `llama-server` from the same package, for example after a llama.cpp release. The chat prompts are pinned the same way (`Fixtures/chat-goldens.json`): they were rendered by jinja2 from each file's own `tokenizer.chat_template` and tokenized by `llama-tokenize`; `scripts/gen-chat-goldens.py` regenerates them in a throwaway venv with `jinja2` installed, and the tests need neither.
+`generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped, modeled cache reads) to standard error, so the output is a pipeline. `chat` reads one user message per line from standard input, writes replies to standard output, and a per-turn report (tokens reused and prefilled) to standard error; `/exit` quits and `/reset` forgets the conversation and the cache. `--no-kv-cache` is the ablation; `--trace-moe` prints every layer's selected experts, their weights, and an expert-usage histogram.
+
+## Measured on this machine
+
+Release build, M2 Max, the machine not idle; see the capstone report for the method and the limitations.
+
+| Model | Backend | Decode | Share of the modeled bandwidth ceiling |
+| --- | --- | --- | --- |
+| SmolLM2-135M Q8_0 | CPU | 30.3 tok/s | — |
+| SmolLM2-135M Q8_0 | Metal | **330 tok/s** | 13% of 2,557 |
+| OLMoE-1B-7B Q8_0 | CPU | 7.3 tok/s | — |
+| OLMoE-1B-7B Q8_0 | Metal | **117.5 tok/s** | 40% of 292 |
+| OLMoE-1B-7B Q4_0/Q6_K | Metal | **119.9 tok/s** | 23% of 527 |
+
+The GEMV is the readable baseline, not a tuned kernel: an isolated large Q8_0 GEMV reaches 121 to 136 GB/s (34 to 37% of a 365 to 372 GB/s streaming probe), short of the M9 70% goal. What was measured is reported; modeled bytes are always labeled modeled.
+
+## Tests and the reference tools
+
+`scripts/test.sh` rather than `swift test`: without Xcode, Swift Testing needs an extra compiler flag and the script adds it only there. It also enforces the import allow-list (Foundation and Metal in `Sources/`), checks that `Package.swift` declares no dependencies, and repeats the skip count at the end.
+
+- `scripts/test.sh --validate` runs the Metal tests under Metal's API and shader validation and scans the output. A kernel that goes out of bounds does not fail the command buffer, so the script fails when a deliberate out-of-bounds **twin** is not reported, and when a real kernel is. There are 14 twins; the gate reports 17 violations, none from a real kernel.
+- `scripts/check-shaders.sh` compiles the bundled shader source offline with every warning an error (28 kernels, 723 lines) and links it; it needs Xcode's Metal Toolchain and skips visibly without it.
+
+Weights are never committed (`models/` and `*.gguf` are git-ignored); `scripts/fetch-models.sh list` shows the pinned files, sizes and hashes. Tests that need a model file skip with a visible message until it is present.
+
+**llama.cpp** (`brew install llama.cpp`) is a development-only oracle for golden vectors and live tokenizer checks; the build and the program never need it. The committed golden files (`Tests/SwiftInferTests/Fixtures/`) are what the tests read:
+
+- `generation-goldens.json` (M4): prompt IDs, last-position logits, greedy continuations and llama.cpp's own noise floor, regenerated by `scripts/gen-generation-goldens.py`.
+- `chat-goldens.json` (M6): the chat prompts rendered by jinja2 from each file's own `tokenizer.chat_template`, with `llama-tokenize` IDs, regenerated by `scripts/gen-chat-goldens.py` in a throwaway venv.
+- `olmoe-goldens.json` (M7): OLMoE's logits, noise floor and first eight greedy tokens, regenerated by `scripts/gen-olmoe-goldens.py`.
+- `tokenizer-goldens.json` and `llama-unicode-classes.json` (M3): tokenizer IDs and llama.cpp's character table, regenerated by the scripts beside them.
+
+## Documentation
+
+One chapter per milestone, each tracing one token through the code and the decisions behind it:
+
+| Chapter | What it covers |
+| --- | --- |
+| [`00-skeleton-and-toolchain`](docs/guide/00-skeleton-and-toolchain.md) | Package layout, Metal at runtime, the import allow-list, `metal-info` |
+| [`01-gguf-reader`](docs/guide/01-gguf-reader.md) | GGUF parsing, validation, corruption, `inspect` |
+| [`02-tensor-formats`](docs/guide/02-tensor-formats.md) | Block formats, CPU dequantization, the quantization bounds |
+| [`03-tokenizer`](docs/guide/03-tokenizer.md) | Byte-level BPE, pre-tokenizers, special tokens, streaming decode |
+| [`04-dense-model-on-cpu`](docs/guide/04-dense-model-on-cpu.md) | The CPU oracle: layers, KV cache, sampling, `generate` |
+| [`05-metal-dense-backend`](docs/guide/05-metal-dense-backend.md) | The GPU kernels, captures, parity, validation twins, `bench` |
+| [`06-kv-cache-and-chat`](docs/guide/06-kv-cache-and-chat.md) | Prefix reuse, `chat` presets, the ablation, layout experiment |
+| [`07-mixture-of-experts`](docs/guide/07-mixture-of-experts.md) | Routing, expert slabs, QK-norm, `--trace-moe`, OLMoE goldens |
+| [`08-mixture-of-experts-on-metal`](docs/guide/08-mixture-of-experts-on-metal.md) | Router/expert/combine kernels, capture parity, throughput |
+| [`09-quantization-and-roofline`](docs/guide/09-quantization-and-roofline.md) | Q4_0/Q6_K, the GEMV roofline, predictions and the missed target |
+| [`CAPSTONE.md`](docs/CAPSTONE.md) | The capstone report: what was built, what was measured, what is not |
+
+## Limitations
+
+The engine is an educational baseline, not a production runtime. The capstone report lists the limitations in full; the short list: the GEMV is below the memory roofline; the CPU is an oracle (7 to 30 tokens/s); the Metal context is limited to 4,096 positions by the attention kernel; there is no batching, continuous batching or speculative decoding, and prefill runs at decode speed; Q4_0 is not faster than Q8_0 on this kernel; the MoE on Metal reaches 40% of its ceiling; Q4_K/Q5_K, `qwen2`/`qwen3moe`, an F16 KV cache, fused kernels, `MTLBinaryArchive`, and the `xctrace` cross-check are not built; the OpenAI-compatible server (M11/M12 in the plan) is an extension that is **not** built; and no comparison with llama.cpp promises bit equality — the criteria are ranks and gaps against a measured noise floor.
