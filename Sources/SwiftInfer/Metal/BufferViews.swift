@@ -10,9 +10,9 @@ extension MTLBuffer {
     /// Copies `count` values of `T` out of the buffer.
     /// Invariant: `T` is a plain-data type (Float, UInt32, ...) and the first `count * stride` bytes were
     /// written by the CPU or by a kernel that has finished (we always wait for the command buffer first).
-    func read<T>(_ type: T.Type, count: Int) -> [T] {
-        precondition(count * MemoryLayout<T>.stride <= length, "read past the end of the buffer")
-        let pointer = contents().bindMemory(to: T.self, capacity: count)
+    func read<T>(_ type: T.Type, count: Int, byteOffset: Int = 0) -> [T] {
+        precondition(byteOffset >= 0 && byteOffset + count * MemoryLayout<T>.stride <= length, "read past the end of the buffer")
+        let pointer = (contents() + byteOffset).bindMemory(to: T.self, capacity: count)
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 

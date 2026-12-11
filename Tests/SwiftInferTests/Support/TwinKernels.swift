@@ -108,6 +108,8 @@ enum LaunchArgument {
     case buffer(MTLBuffer)
     case count(UInt32)
     case scalar(Float)
+    /// A 64-bit constant, for the expert kernels' slab byte offset.
+    case long(UInt64)
 }
 
 enum LaunchGrid {
@@ -180,6 +182,8 @@ final class TwinLaunch {
                     encoder.setBytes(&value, length: MemoryLayout<UInt32>.size, index: index)
                 case .scalar(var value):
                     encoder.setBytes(&value, length: MemoryLayout<Float>.size, index: index)
+                case .long(var value):
+                    encoder.setBytes(&value, length: MemoryLayout<UInt64>.size, index: index)
                 }
             }
             switch grid {
@@ -227,7 +231,7 @@ enum TwinCases {
 
     /// The twins, one per kernel family. `embed_row_f16`, `embed_row_bf16`, `gemv_f16` and `gemv_bf16` are the f32 kernel with another
     /// element type and the same guard; `siblings` says which twin stands for them, and a test checks their guards are equal.
-    static let all: [TwinCase] = [
+    private static let denseCases: [TwinCase] = [
         TwinCase(kernel: "embed_row_f32", stores: true, removesGuard: true, run: { launch in
             let n = size
             let table = try launch.floats(gaussian(2 * n, seed: 1), name: "table")
@@ -375,7 +379,12 @@ enum TwinCases {
             return out.read(Float.self, count: n)
         }, expected: {
             let gate = gaussian(size, seed: 16).map(Double.init), up = gaussian(size, seed: 17).map(Double.init)
-            return (0..<size).map { Float(gate[$0] / (1 + Foundation.exp(-gate[$0])) * up[$0]) }
+            var result = [Float](repeating: 0, count: size)
+            for i in 0..<size {
+                let value: Double = gate[i] / (1 + Foundation.exp(-gate[i])) * up[i]
+                result[i] = Float(value)
+            }
+            return result
         }),
 
         TwinCase(kernel: "add_residual", stores: true, removesGuard: true, run: { launch in
@@ -388,10 +397,90 @@ enum TwinCases {
         }, expected: { zip(gaussian(size, seed: 18), gaussian(size, seed: 19)).map { $0 + $1 } }),
     ]
 
+    /// The MoE kernels. Kept apart from the dense cases so that the Swift type checker is not asked to solve one huge
+    /// array literal; each piece is checked on its own.
+    private static let moeCases: [TwinCase] = [
+        // One expert of a 4,098-row Q8_0 tensor: the same guard and the same overshoot as gemv_q8_0, with the id read on the GPU.
+        TwinCase(kernel: "gemv_q8_0_experts", stores: true, removesGuard: true, run: { launch in
+            let rows = 4098, columns = 32, slot = 1
+            let weights = try launch.bytes(QuantReference.encodeQ8_0(gaussian(rows * columns, seed: 31)).bytes,
+                                           name: "weights", overshoot: 2 * 34)
+            let ids = try launch.bytes([UInt8](repeating: 0, count: 64), name: "ids")
+            let x = try launch.floats(gaussian(columns, seed: 32), name: "x")
+            let y = try launch.floats([Float](repeating: 0, count: rows), name: "y", overshoot: 8, watch: true)
+            try launch.run([.buffer(weights), .buffer(x), .buffer(y), .count(UInt32(rows)), .count(UInt32(columns)),
+                            .buffer(ids), .count(UInt32(slot)), .long(UInt64(34 * rows))],
+                           .groups((rows + 3) / 4, threadsPerGroup: 128))
+            return y.read(Float.self, count: rows)
+        }, expected: {
+            let rows = 4098, columns = 32
+            let w = QuantReference.decodeQ8_0(QuantReference.encodeQ8_0(gaussian(rows * columns, seed: 31)).bytes)
+            let x = gaussian(columns, seed: 32)
+            var result = [Float](repeating: 0, count: rows)
+            for r in 0..<rows {
+                var total = 0.0
+                for c in 0..<columns { total += w[r * columns + c] * Double(x[c]) }
+                result[r] = Float(total)
+            }
+            return result
+        }),
+
+        // The router with a forged `usedCount`: every id and weight it writes after the eighth is past its buffers.
+        TwinCase(kernel: "moe_router_topk", stores: true, removesGuard: false, run: { launch in
+            let experts = 8
+            let stored = 4800
+            let logits = try launch.floats(gaussian(experts, seed: 41), name: "logits")
+            let ids = try launch.floats([Float](repeating: 0, count: stored), name: "ids", overshoot: 4, watch: true)
+            let weights = try launch.floats([Float](repeating: 0, count: stored), name: "weights", overshoot: 4, watch: true)
+            let used = UInt32(launch.outOfBounds ? stored + 1 : 8)
+            try launch.run([.buffer(logits), .buffer(ids), .buffer(weights), .count(UInt32(experts)), .count(used),
+                            .count(0), .scalar(1)], .groups(1, threadsPerGroup: 1, threadgroupMemory: 32))
+            // The ids are UInt32 in the buffer; reading them as Float would compare bit patterns.
+            return ids.read(UInt32.self, count: 8).map { Float($0) } + weights.read(Float.self, count: 8)
+        }, expected: {
+            let logits: [Float] = gaussian(8, seed: 41).map { Float($0) }
+            let route: MoERoute = try! cpuRoute(layer: 0, logits: logits, usedCount: 8, renormalize: false, scale: 1)
+            var result: [Float] = []
+            for id in route.expertIDs { result.append(Float(id)) }
+            result.append(contentsOf: route.weights)
+            return result
+        }),
+
+        // The combine kernel with a forged `count`: its stores go past `out`, and its reads stay inside a wider output buffer.
+        TwinCase(kernel: "moe_combine", stores: true, removesGuard: true, run: { launch in
+            let count = 4608, used = 2
+            let outputs = try launch.floats(gaussian(used * (count + extra), seed: 42), name: "outputs")
+            let weights = try launch.floats([0.25, 0.75], name: "weights")
+            let out = try launch.floats([Float](repeating: 0, count: count), name: "out", overshoot: overshootBytes, watch: true)
+            // The out-of-bounds launch asks for more threads, not for a bigger `count`: the kernel's guard must be the thing
+            // that stops it, as for every other thread-per-element kernel.
+            let width = count + (launch.outOfBounds ? extra : 0)
+            try launch.run([.buffer(outputs), .buffer(weights), .buffer(out), .count(UInt32(count)), .count(UInt32(used))],
+                           .threads(width: width, group: threads256))
+            return out.read(Float.self, count: count)
+        }, expected: {
+            let count = 4608, used = 2
+            let outputs = gaussian(used * count, seed: 42)
+            let weights: [Float] = [0.25, 0.75]
+            var result = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                var total = 0.0
+                for k in 0..<used { total += Double(weights[k]) * Double(outputs[k * count + i]) }
+                result[i] = Float(total)
+            }
+            return result
+        }),
+
+    ]
+
+    static let all: [TwinCase] = denseCases + moeCases
+
     /// The kernels of the library that a twin stands for without being a twin itself: the same guard, another element type.
     static let siblings: [String: String] = [
         "embed_row_f16": "embed_row_f32", "embed_row_bf16": "embed_row_f32",
         "gemv_f16": "gemv_f32", "gemv_bf16": "gemv_f32",
+        "gemv_f32_experts": "gemv_q8_0_experts", "gemv_f16_experts": "gemv_q8_0_experts",
+        "gemv_bf16_experts": "gemv_q8_0_experts",
     ]
 
     /// What rope_norm (adjacent features) or rope_neox (features half a head apart) must give on the shape of `ropeLaunch`.

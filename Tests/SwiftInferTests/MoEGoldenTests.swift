@@ -96,6 +96,24 @@ struct MoEGoldenTests {
         }
     }
 
+    @Test("M8 · OLMoE on the GPU: 32 greedy tokens are the CPU model's, token for token",
+          .enabled(if: ModelFiles.isFull(.olmoeQ8), ModelFiles.fullHint(.olmoeQ8)))
+    func metalGreedy() throws {
+        let url = try #require(ModelFiles.fullURL(for: .olmoeQ8))
+        let goldens = try OLMoEGoldens.load()
+        let file = try GGUFFile(path: url.path)
+        let weights = try ModelWeights(file: file)
+        let tokenizer = try Tokenizer(file: file)
+        let prompt = goldens.prompts[0].promptIDs
+        var cpu = try GenerationSession(backend: try CPUModel(weights: weights, capacity: 64), tokenizer: tokenizer)
+        var gpu = try GenerationSession(backend: try MetalModel(weights: weights, capacity: 64), tokenizer: tokenizer)
+        let expected = try cpu.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 32))
+        let actual = try gpu.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 32))
+        #expect(actual.tokens == expected.tokens)
+        #expect(actual.text == expected.text)
+        #expect(actual.finishReason == expected.finishReason)
+    }
+
     @Test("OLMoE Q8_0: the prompt IDs, the ten largest logits at the last position, and eight greedy tokens are llama.cpp's",
           .enabled(if: ModelFiles.isFull(.olmoeQ8), ModelFiles.fullHint(.olmoeQ8)), arguments: 0..<2)
     func reproducesGoldens(index: Int) throws {

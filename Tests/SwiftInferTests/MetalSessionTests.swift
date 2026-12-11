@@ -70,7 +70,7 @@ struct MetalSessionTests {
                     Issue.record("expected an 'unsupported' error, got \(error)")
                     return
                 }
-                #expect(reason.contains("Q4_0") && reason.contains("attn_q"), "\(reason)")
+                #expect(reason.contains("Q4_0") && reason.contains("blk.0."), "\(reason)")
             } catch {
                 Issue.record("expected a MetalError, got \(error)")
             }
@@ -199,7 +199,7 @@ struct MetalSessionTests {
     @Test("check runs every kernel against the CPU, and with a model file compares the whole model, capture by capture")
     func checkReports() throws {
         let kernels = try checkReport()
-        #expect(kernels.passed && kernels.text.contains("all 29 kernel checks pass"), "\(kernels.text)")
+        #expect(kernels.passed && kernels.text.contains("all 36 kernel checks pass"), "\(kernels.text)")
         #expect(kernels.text.contains("embed_row_f32") && kernels.text.contains("attention_decode") && kernels.text.contains("gemv_q8_0"))
         #expect(!kernels.text.contains("FAIL") && !kernels.text.contains("Model "), "no model file was given")
 
@@ -221,15 +221,15 @@ struct MetalSessionTests {
         // A zero allowance fails every kernel whose Float32 sums differ from the oracle's Double ones in any bit, and keeps the exact ones.
         let kernels = try checkReport(kernelTolerance: zero)
         #expect(!kernels.passed && kernels.text.contains("kernel checks FAIL: "), "\(kernels.text)")
-        #expect(kernels.text.contains("FAIL") && !kernels.text.contains("all 29 kernel checks pass"))
+        #expect(kernels.text.contains("FAIL") && !kernels.text.contains("all 36 kernel checks pass"))
         let failing = kernels.text.split(separator: "\n").filter { $0.hasSuffix("FAIL") }
-        #expect(failing.count > 10 && failing.count < 29, "some kernels are exact and some are not: \(failing.count) fail")
+        #expect(failing.count > 10 && failing.count < 36, "some kernels are exact and some are not: \(failing.count) fail")
         #expect(failing.contains { $0.contains("gemv_f32") } && !failing.contains { $0.contains("embed_row_f32") }, "\(kernels.text)")
 
         try Self.withTinyFile { path -> Void in
             // The kernels pass and the model does not: the verdict is a fail, and the text says both things.
             let model = try checkReport(modelPath: path, prompt: "Hi there", maxTokens: 4, modelTolerance: zero)
-            #expect(!model.passed && model.text.contains("all 29 kernel checks pass") && model.text.contains("first divergence at"), "\(model.text)")
+            #expect(!model.passed && model.text.contains("all 36 kernel checks pass") && model.text.contains("first divergence at"), "\(model.text)")
             // The model passes and a kernel does not: also a fail.
             let kernel = try checkReport(modelPath: path, prompt: "Hi there", maxTokens: 4, kernelTolerance: zero)
             #expect(!kernel.passed && kernel.text.contains("within tolerance"), "\(kernel.text)")
@@ -262,16 +262,17 @@ struct MetalSessionTests {
         let weights = try TinyModel(spec).weights()
         let config = weights.config
         let plan = ScratchPlan(config: config, vocabulary: weights.vocabularySize)
-        // By hand, from the spec: x, xn, q, k, v, attended, projected, gate, up, hidden, logits, cosines, sines.
+        // By hand, from the spec: x, xn, qn, kn, q, k, v, attended, projected, gate, up, hidden, logits, cosines, sines.
         let rotated = spec.ropeDimensions ?? spec.headDimension
-        let expected = [spec.embedding, spec.embedding, spec.queryWidth, spec.keyValueWidth, spec.keyValueWidth, spec.queryWidth, spec.embedding,
+        let expected = [spec.embedding, spec.embedding, spec.queryWidth, spec.keyValueWidth, spec.queryWidth, spec.keyValueWidth,
+                        spec.keyValueWidth, spec.queryWidth, spec.embedding,
                         spec.feedForward, spec.feedForward, spec.feedForward, spec.vocabulary, rotated / 2, rotated / 2]
         #expect(plan.floatCounts == expected)
         #expect(plan.totalBytes == expected.reduce(0, +) * 4)
 
         let buffers = try ScratchBuffers(plan: plan, context: try MetalContext())
-        let all = [buffers.x, buffers.xn, buffers.q, buffers.k, buffers.v, buffers.attended, buffers.projected, buffers.gate, buffers.up,
-                   buffers.hidden, buffers.logits, buffers.cosines, buffers.sines]
+        let all = [buffers.x, buffers.xn, buffers.qn, buffers.kn, buffers.q, buffers.k, buffers.v, buffers.attended, buffers.projected,
+                   buffers.gate, buffers.up, buffers.hidden, buffers.logits, buffers.cosines, buffers.sines]
         #expect(all.map { $0.length / 4 } == expected, "each buffer holds what its role needs, no more and no less")
         #expect(all.reduce(0) { $0 + $1.length } == plan.totalBytes)
         #expect(Set(all.map { $0.gpuAddress }).count == all.count, "no two roles share a buffer: a kernel never reads what it writes")

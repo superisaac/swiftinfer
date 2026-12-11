@@ -22,6 +22,16 @@ struct MetalModelTests {
     /// The tiny models of M4 that the GPU can run. Q4_0 has no kernel before M9; `unsupportedFormats` shows that it is refused.
     static let cases = CPUModelTests.cases.filter { $0.spec.matrixType != .q4_0 }
 
+    /// Tiny MoE models for M8: 2 to 4 experts, top-1 to top-3, GQA and MHA, F32 and Q8_0 weights.
+    static let moeCases = [
+        TinyModelSpec(blocks: 1, embedding: 16, heads: 2, kvHeads: 1, feedForward: 16, vocabulary: 266, seed: 31, includeToyTokenizer: true,
+                      experts: 2, expertsUsed: 1, expertFeedForward: 12),
+        TinyModelSpec(blocks: 2, embedding: 16, heads: 2, kvHeads: 1, feedForward: 16, vocabulary: 266, seed: 32, includeToyTokenizer: true,
+                      experts: 3, expertsUsed: 2, expertFeedForward: 12),
+        TinyModelSpec(blocks: 2, embedding: 32, heads: 4, kvHeads: 4, feedForward: 32, vocabulary: 266,
+                      matrixType: .q8_0, seed: 33, includeToyTokenizer: true, experts: 4, expertsUsed: 3, expertFeedForward: 32),
+    ]
+
     /// Kernels dispatched by one decode step: the embedding, 16 per block, the final norm and the output matrix.
     static func dispatches(blocks: Int) -> Int { 1 + 16 * blocks + 2 }
 
@@ -193,6 +203,48 @@ struct MetalModelTests {
         #expect(session.backend.cachedLength == tokens.count)
     }
 
+    @Test("M8 · a tiny olmoe: every named capture equals the CPU model's, the top-k ids exactly and the weights within 1e-5",
+          arguments: MetalModelTests.moeCases)
+    func moeCapturesMatch(_ spec: TinyModelSpec) throws {
+        let weights = try TinyModel(spec).weights()
+        var cpu = try CPUModel(weights: weights, capacity: Self.tokens.count)
+        let gpu = try MetalModel(weights: weights, capacity: Self.tokens.count)
+        for (position, token) in Self.tokens.enumerated() {
+            let expected = CaptureLog()
+            let actual = CaptureLog()
+            _ = try cpu.step(token: token, position: position, capture: expected.record)
+            _ = try gpu.step(token: token, position: position, capture: actual.record)
+            #expect(actual.captures.map(\.name) == CaptureName.sequence(layerCount: spec.blocks, mixtureOfExperts: true))
+            let report = try compareCaptures(reference: expected.captures, candidate: actual.captures,
+                                             tolerance: modelParityTolerance)
+            #expect(report.isWithinTolerance, "position \(position): \(report.summary)")
+            // The plan's stricter MoE promise: ids exact, weights within 1e-5.
+            let expectedByName = Dictionary(uniqueKeysWithValues: expected.captures.map { ($0.name, $0.values) })
+            let actualByName = Dictionary(uniqueKeysWithValues: actual.captures.map { ($0.name, $0.values) })
+            for layer in 0..<spec.blocks {
+                let idsName = CaptureName.moeTopK(layer), weightsName = CaptureName.moeWeights(layer)
+                #expect(actualByName[idsName] == expectedByName[idsName], "position \(position), \(idsName)")
+                let weightDifference = ErrorMetrics(reference: expectedByName[weightsName] ?? [],
+                                                    candidate: actualByName[weightsName] ?? []).maxAbsoluteError
+                #expect(weightDifference < 1e-5, "position \(position), \(weightsName): \(weightDifference)")
+            }
+        }
+    }
+
+    @Test("M8 · a tiny olmoe: 32 greedy tokens from the Metal model are the CPU model's", arguments: MetalModelTests.moeCases)
+    func moeGreedy(_ spec: TinyModelSpec) throws {
+        let model = TinyModel(spec)
+        let file = try model.file()
+        let tokenizer = try Tokenizer(file: file)
+        var cpu = try GenerationSession(backend: try CPUModel(weights: try ModelWeights(file: file), capacity: 64), tokenizer: tokenizer)
+        var gpu = try GenerationSession(backend: try MetalModel(weights: try ModelWeights(file: file), capacity: 64), tokenizer: tokenizer)
+        let prompt = [3, 7, 1]
+        let expected = try cpu.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 32))
+        let actual = try gpu.generate(GenerationRequest(promptTokens: prompt, maxNewTokens: 32))
+        #expect(actual.tokens == expected.tokens && actual.text == expected.text)
+        #expect(actual.finishReason == expected.finishReason && actual.completionTokens == expected.completionTokens)
+    }
+
     @Test("after a run the GPU cache holds what the CPU cache holds, in the same layout, key after RoPE and value unrotated",
           arguments: [TinyModelSpec(), TinyModelSpec(kvHeads: 1), TinyModelSpec(kvHeads: 4, ropeDimensions: 4), TinyModelSpec(blocks: 3, keyLength: 16)])
     func cacheContents(spec: TinyModelSpec) throws {
@@ -313,7 +365,7 @@ struct MetalModelTests {
         }
         let q4 = TinyModelSpec(matrixType: .q4_0)
         let everything = try #require(refusal(try TinyModel(q4).weights()), "a Q4_0 model must be refused")
-        #expect(everything.contains("blk.0.attn_q.weight") && everything.contains("Q4_0") && everything.contains("M9"), "\(everything)")
+        #expect(everything.contains("blk.0.") && everything.contains("Q4_0") && everything.contains("M9"), "\(everything)")
 
         // One tensor of another format, in an otherwise runnable model: each of these is found and named.
         let spec = TinyModelSpec()

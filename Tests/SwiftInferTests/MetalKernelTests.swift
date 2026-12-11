@@ -38,7 +38,7 @@ struct MetalKernelTests {
         var parity = try KernelParity(context: context)
         parity.tolerance = Self.tight
         let results = try parity.standardSuite()
-        #expect(results.count == 29)
+        #expect(results.count == 36)
         for result in results { expectPass(result) }
         let probes: Set<String> = ["add_one", "read_xor", "bump"]
         #expect(Set(results.map(\.kernel)) == Set(context.library.functionNames).subtracting(probes), "every kernel of the library is checked")

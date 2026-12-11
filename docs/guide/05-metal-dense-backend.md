@@ -4,6 +4,8 @@ Milestone M5 runs the model of M4 on the GPU: the same 30 layers, the same weigh
 
 **Course lessons:** P004 (the matrix-vector product), P009 (stable softmax), P010 (RMSNorm), P015 (RoPE), P023 (cached single-token attention), P041 (buffer reuse and memory planning), P042 (checkpoint parity and the first divergence), P044 and P047 (the honest report).
 
+> The counts in this chapter are M5's record. M7 and M8 added six kernels (two MoE routing/combine kernels and four expert GEMVs), so the library now has **24 kernels**, `check` runs **36 kernel checks**, the validation gate requires **14 twins** and reports **17** violations, and the shader lint is 557 lines. The M5 numbers are kept because they are what M5 measured; the plan's M8 result lists the new ones.
+
 ## What exists after M5
 
 | Path | What it is |

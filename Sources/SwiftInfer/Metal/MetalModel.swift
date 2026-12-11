@@ -29,7 +29,10 @@ public struct StepTiming: Sendable {
 public final class MetalModel: DecoderBackend {
     /// The bindings of one block's tensors.
     private struct BoundLayer {
-        let attentionNorm, query, key, value, output, feedForwardNorm, gate, up, down: WeightBinding
+        let attentionNorm, query, key, value, output, feedForwardNorm: WeightBinding
+        let queryNorm, keyNorm: WeightBinding?
+        let dense: (gate: WeightBinding, up: WeightBinding, down: WeightBinding)?
+        let router, gateExperts, upExperts, downExperts: WeightBinding?
     }
 
     public let weights: ModelWeights
@@ -42,6 +45,8 @@ public final class MetalModel: DecoderBackend {
     public let weightBufferSeconds: Double
     /// The timing of the last completed step.
     public private(set) var lastStepTiming: StepTiming?
+    /// `--trace-moe`: called after the step's command buffer has completed, with each layer's route. nil: no readback.
+    public var onMoE: ((MoERoute) -> Void)?
     /// How many kernels the last completed step dispatched: the embedding, 16 per layer and the final norm and output matrix, so
     /// 1 + 16 * 30 + 2 = 483 for SmolLM2 (the plan's section 10 guessed about 425).
     public private(set) var lastDispatchCount = 0
@@ -57,9 +62,6 @@ public final class MetalModel: DecoderBackend {
     /// - Parameter layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
     public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor) throws {
         let config = weights.config
-        guard !config.isMoE else {
-            throw MetalError.unsupported("the Metal backend does not run mixture-of-experts models yet (M8); use --backend cpu")
-        }
         guard capacity <= StepEncoder.maximumContext else {
             throw MetalError.unsupported(
                 "a context of \(capacity) positions is longer than the \(StepEncoder.maximumContext) that the attention kernel runs, with the scores of a head in threadgroup memory (the online softmax of P019 would lift the limit)")
@@ -81,13 +83,21 @@ public final class MetalModel: DecoderBackend {
         var boundLayers: [BoundLayer] = []
         for (index, layer) in weights.layers.enumerated() {
             let prefix = "blk.\(index)."
-            guard let dense = layer.dense else {
-                throw MetalError.unsupported("the Metal backend does not run mixture-of-experts models yet (M8); use --backend cpu")
+            let dense: (gate: WeightBinding, up: WeightBinding, down: WeightBinding)? = try layer.dense.map {
+                (gate: try bound($0.gate), up: try bound($0.up), down: try bound($0.down))
             }
+            let moe: (router: WeightBinding, gateExperts: WeightBinding, upExperts: WeightBinding, downExperts: WeightBinding)? =
+                try layer.moe.map {
+                    (router: try bound($0.router), gateExperts: try bound($0.gateExperts),
+                     upExperts: try bound($0.upExperts), downExperts: try bound($0.downExperts))
+                }
             boundLayers.append(BoundLayer(
                 attentionNorm: try norm(prefix + "attn_norm.weight"), query: try bound(layer.query), key: try bound(layer.key),
                 value: try bound(layer.value), output: try bound(layer.output), feedForwardNorm: try norm(prefix + "ffn_norm.weight"),
-                gate: try bound(dense.gate), up: try bound(dense.up), down: try bound(dense.down)))
+                queryNorm: try layer.queryNorm.map { _ in try norm(prefix + "attn_q_norm.weight") },
+                keyNorm: try layer.keyNorm.map { _ in try norm(prefix + "attn_k_norm.weight") },
+                dense: dense,
+                router: moe?.router, gateExperts: moe?.gateExperts, upExperts: moe?.upExperts, downExperts: moe?.downExperts))
         }
 
         self.context = context
@@ -151,6 +161,15 @@ public final class MetalModel: DecoderBackend {
         try encoder.finish()
         let done = DispatchTime.now().uptimeNanoseconds
         cache.commitAppend()
+        if let onMoE, config.isMoE, let idsBuffer = scratch.expertIDs, let weightsBuffer = scratch.expertWeights {
+            let used = config.expertUsedCount
+            for layer in 0..<layers.count {
+                let offset = layer * used * MemoryLayout<UInt32>.stride
+                let ids = idsBuffer.read(UInt32.self, count: used, byteOffset: offset).map(Int.init)
+                let weights = weightsBuffer.read(Float.self, count: used, byteOffset: offset)
+                onMoE(MoERoute(layer: layer, position: position, expertIDs: ids, weights: weights, probabilities: []))
+            }
+        }
         lastDispatchCount = encoder.dispatchCount
         lastStepTiming = StepTiming(
             encodeSeconds: Double(encoded - start) / 1e9, gpuSeconds: encoder.gpuSeconds, waitSeconds: Double(done - encoded) / 1e9)
@@ -177,15 +196,24 @@ public final class MetalModel: DecoderBackend {
             try encoder.gemv(layer.query, x: s.xn, into: s.q)
             try encoder.gemv(layer.key, x: s.xn, into: s.k)
             try encoder.gemv(layer.value, x: s.xn, into: s.v)
-            encoder.rope(s.q, cosines: s.cosines, sines: s.sines, headCount: config.headCount,
+            // Whole-vector QK-norm before RoPE (plan C7), as llama.cpp's olmoe graph does; the norm writes another buffer.
+            var queryBuffer = s.q
+            var keyBuffer = s.k
+            if let queryNorm = layer.queryNorm, let keyNorm = layer.keyNorm {
+                encoder.rmsNorm(s.q, weight: queryNorm, into: s.qn, epsilon: epsilon)
+                encoder.rmsNorm(s.k, weight: keyNorm, into: s.kn, epsilon: epsilon)
+                queryBuffer = s.qn
+                keyBuffer = s.kn
+            }
+            encoder.rope(queryBuffer, cosines: s.cosines, sines: s.sines, headCount: config.headCount,
                          headDimension: config.headDimension, pairs: pairs, style: config.spec.ropeStyle)
-            encoder.rope(s.k, cosines: s.cosines, sines: s.sines, headCount: config.headCountKV,
+            encoder.rope(keyBuffer, cosines: s.cosines, sines: s.sines, headCount: config.headCountKV,
                          headDimension: config.headDimension, pairs: pairs, style: config.spec.ropeStyle)
-            try encoder.checkpoint(CaptureName.query(index), s.q, count: config.queryWidth)
-            try encoder.checkpoint(CaptureName.key(index), s.k, count: config.keyValueWidth)
+            try encoder.checkpoint(CaptureName.query(index), queryBuffer, count: config.queryWidth)
+            try encoder.checkpoint(CaptureName.key(index), keyBuffer, count: config.keyValueWidth)
             try encoder.checkpoint(CaptureName.value(index), s.v, count: config.keyValueWidth)
-            encoder.kvAppend(key: s.k, value: s.v, cache: cache, layer: index, position: position)
-            encoder.attention(query: s.q, cache: cache, layer: index, visible: position + 1, queryHeadCount: config.headCount, into: s.attended)
+            encoder.kvAppend(key: keyBuffer, value: s.v, cache: cache, layer: index, position: position)
+            encoder.attention(query: queryBuffer, cache: cache, layer: index, visible: position + 1, queryHeadCount: config.headCount, into: s.attended)
             try encoder.checkpoint(CaptureName.attentionContext(index), s.attended, count: config.queryWidth)
             try encoder.gemv(layer.output, x: s.attended, into: s.projected)
             encoder.addResidual(s.x, s.projected, count: embeddingWidth)
@@ -194,11 +222,60 @@ public final class MetalModel: DecoderBackend {
             // Feed-forward
             encoder.rmsNorm(s.x, weight: layer.feedForwardNorm, into: s.xn, epsilon: epsilon)
             try encoder.checkpoint(CaptureName.feedForwardNorm(index), s.xn, count: embeddingWidth)
-            try encoder.gemv(layer.gate, x: s.xn, into: s.gate)
-            try encoder.gemv(layer.up, x: s.xn, into: s.up)
-            encoder.swiglu(gate: s.gate, up: s.up, into: s.hidden, count: config.feedForwardLength)
-            try encoder.checkpoint(CaptureName.feedForwardActivation(index), s.hidden, count: config.feedForwardLength)
-            try encoder.gemv(layer.down, x: s.hidden, into: s.projected)
+            if let dense = layer.dense {
+                try encoder.gemv(dense.gate, x: s.xn, into: s.gate)
+                try encoder.gemv(dense.up, x: s.xn, into: s.up)
+                encoder.swiglu(gate: s.gate, up: s.up, into: s.hidden, count: config.feedForwardLength)
+                try encoder.checkpoint(CaptureName.feedForwardActivation(index), s.hidden, count: config.feedForwardLength)
+                try encoder.gemv(dense.down, x: s.hidden, into: s.projected)
+            } else {
+                guard let router = layer.router, let gateExperts = layer.gateExperts, let upExperts = layer.upExperts,
+                      let downExperts = layer.downExperts else {
+                    throw MetalError.commandFailed("the layer has neither a dense nor a mixture-of-experts feed-forward")
+                }
+                guard let routerLogits = s.routerLogits, let idsBuffer = s.expertIDs, let weightsBuffer = s.expertWeights,
+                      let expertHidden = s.expertHidden, let expertOutput = s.expertOutput else {
+                    throw MetalError.commandFailed("the mixture-of-experts scratch buffers are missing")
+                }
+                let used = config.expertUsedCount
+                let width = config.expertFeedForwardLength
+                let idsOffset = index * used * MemoryLayout<UInt32>.stride
+                try encoder.gemv(router, x: s.xn, into: routerLogits)
+                encoder.moeRouterTopK(
+                    logits: routerLogits, ids: idsBuffer, idsOffset: idsOffset, weights: weightsBuffer,
+                    weightsOffset: idsOffset, expertCount: config.expertCount, usedCount: used,
+                    renormalize: config.renormalizeExpertWeights, scale: config.expertWeightsScale)
+                try encoder.checkpointIDs(CaptureName.moeTopK(index), idsBuffer, offset: idsOffset, count: used)
+                try encoder.checkpoint(CaptureName.moeWeights(index), weightsBuffer, byteOffset: idsOffset, count: used)
+                func slabBytes(_ weight: WeightBinding, rowsPerExpert: Int) throws -> Int {
+                    guard let rowBytes = weight.type.rowByteCount(columns: weight.columns) else {
+                        throw MetalError.invalidArgument("\(weight.columns) columns is not a whole number of \(weight.type.name) blocks")
+                    }
+                    return rowBytes * rowsPerExpert
+                }
+                let gateSlab = try slabBytes(gateExperts, rowsPerExpert: width)
+                let upSlab = try slabBytes(upExperts, rowsPerExpert: width)
+                let downSlab = try slabBytes(downExperts, rowsPerExpert: embeddingWidth)
+                for slot in 0..<used {
+                    let hiddenOffset = slot * width * MemoryLayout<Float>.stride
+                    let outputOffset = slot * embeddingWidth * MemoryLayout<Float>.stride
+                    try encoder.gemvExperts(
+                        gateExperts, x: s.xn, xOffset: 0, into: s.gate, yOffset: 0, ids: idsBuffer,
+                        idsOffset: idsOffset, slot: slot, slabBytes: gateSlab, rowsPerExpert: width)
+                    try encoder.gemvExperts(
+                        upExperts, x: s.xn, xOffset: 0, into: s.up, yOffset: 0, ids: idsBuffer,
+                        idsOffset: idsOffset, slot: slot, slabBytes: upSlab, rowsPerExpert: width)
+                    encoder.swiglu(gate: s.gate, up: s.up, into: expertHidden, outOffset: hiddenOffset, count: width)
+                    try encoder.gemvExperts(
+                        downExperts, x: expertHidden, xOffset: hiddenOffset, into: expertOutput, yOffset: outputOffset,
+                        ids: idsBuffer, idsOffset: idsOffset, slot: slot, slabBytes: downSlab,
+                        rowsPerExpert: embeddingWidth)
+                }
+                encoder.moeCombine(
+                    expertOutputs: expertOutput, weights: weightsBuffer, weightsOffset: idsOffset,
+                    usedCount: used, count: embeddingWidth, into: s.projected)
+                try encoder.checkpoint(CaptureName.moeOutput(index), s.projected, count: embeddingWidth)
+            }
             encoder.addResidual(s.x, s.projected, count: embeddingWidth)
             try encoder.checkpoint(CaptureName.layerOutput(index), s.x, count: embeddingWidth)
         }

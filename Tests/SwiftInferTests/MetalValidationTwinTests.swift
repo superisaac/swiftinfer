@@ -35,7 +35,14 @@ struct MetalValidationTwinTests {
         let real = try Twin.text(of: item.kernel, in: source)
         let twin = try Twin.make(item.kernel, removingGuard: item.removesGuard, in: source)
         let statement = Twin.guardStatement(in: real)
-        #expect((statement != nil) == item.removesGuard, "\(item.kernel): the case and the source disagree about whether there is a guard")
+        // A kernel whose guard is not a bounds check (the router's "only thread 0 works") is twinned by forging an argument,
+        // and the guard stays; every other kernel with a guard has it cut out.
+        if item.removesGuard {
+            #expect(statement != nil, "\(item.kernel): the case says there is a guard to cut, but none was found")
+        } else {
+            #expect(statement == nil || item.kernel == "moe_router_topk",
+                    "\(item.kernel): a guard stays only where it is not a bounds check")
+        }
         #expect(twin != real && twin.contains("kernel void twin_\(item.kernel)(") && !twin.contains("kernel void \(item.kernel)("))
         if let statement, item.removesGuard {
             #expect(!twin.contains(statement) && twin.contains(Self.cut), "the guard '\(statement)' must be gone")

@@ -257,6 +257,83 @@ public struct KernelParity {
                       expected: expected, actual: out.read(Float.self, count: expected.count))
     }
 
+    /// `moe_router_topk`: the softmax and the selection. The ids are compared exactly (a difference of one would be a mismatch far
+    /// beyond the tolerance) and the weights within it.
+    public func moeRouterTopK(
+        expertCount: Int, usedCount: Int, renormalize: Bool = false, scale: Float = 1, seed: UInt64 = 1
+    ) throws -> ParityResult {
+        var random = ParityRandom(seed: seed)
+        let logits = random.floats(expertCount, scale: 3)
+        let expectedRoute = try cpuRoute(
+            layer: 0, logits: logits, usedCount: usedCount, renormalize: renormalize, scale: scale)
+        let logitsBuffer = try upload(logits)
+        let ids = try context.makeBuffer(length: usedCount * MemoryLayout<UInt32>.stride)
+        let weights = try empty(floats: usedCount)
+        let step = try encoder()
+        step.moeRouterTopK(logits: logitsBuffer, ids: ids, idsOffset: 0, weights: weights, weightsOffset: 0,
+                          expertCount: expertCount, usedCount: usedCount, renormalize: renormalize, scale: scale)
+        try step.finish()
+        let actualIDs = ids.read(UInt32.self, count: usedCount).map { Float($0) }
+        let actualWeights = weights.read(Float.self, count: usedCount)
+        return result("moe_router_topk", "\(expertCount) experts, top \(usedCount), renormalize \(renormalize), scale \(scale)",
+                      expected: expectedRoute.expertIDs.map { Float($0) } + expectedRoute.weights,
+                      actual: actualIDs + actualWeights)
+    }
+
+    /// `gemv_*_experts`: one expert's slab of a 3-D tensor, addressed by an id that lives in a buffer (plan C2 and D8).
+    public func gemvExperts(
+        type: GGMLType, experts: Int, rowsPerExpert: Int, columns: Int, slot: Int, seed: UInt64 = 1
+    ) throws -> ParityResult {
+        var random = ParityRandom(seed: seed)
+        let rows = experts * rowsPerExpert
+        let bytes = random.matrixBytes(type: type, rows: rows, columns: columns, scale: 1 / Double(columns).squareRoot())
+        let x = random.floats(columns)
+        var ids = (0..<slot + 1).map { _ in UInt32(Int(random.uniform() * Double(experts)) % experts) }
+        ids[slot] = UInt32(slot % experts)
+        let weight = try upload(bytes, type: type, rows: rows, columns: columns, offset: 0)
+        let input = try upload(x)
+        let out = try empty(floats: rowsPerExpert)
+        let idBuffer = try context.makeBuffer(length: ids.count * MemoryLayout<UInt32>.stride)
+        idBuffer.write(ids)
+        let rowBytes = try required(type.rowByteCount(columns: columns))
+        let step = try encoder()
+        try step.gemvExperts(weight, x: input, xOffset: 0, into: out, yOffset: 0, ids: idBuffer, idsOffset: 0,
+                             slot: slot, slabBytes: rowBytes * rowsPerExpert, rowsPerExpert: rowsPerExpert)
+        try step.finish()
+        let expert = Int(ids[slot])
+        let expected: [Double] = try bytes.withUnsafeBytes { matrix in
+            try x.withUnsafeBufferPointer { vector in
+                try (0..<rowsPerExpert).map { row in
+                    let start = (expert * rowsPerExpert + row) * rowBytes
+                    return Double(try type.dot(row: UnsafeRawBufferPointer(rebasing: matrix[start ..< start + rowBytes]),
+                                               columns: columns, with: vector))
+                }
+            }
+        }
+        return result("gemv_" + suffix(type) + "_experts",
+                      "\(experts) experts of \(rowsPerExpert) x \(columns), expert \(expert) in slot \(slot)",
+                      expected: expected.map(Float.init), actual: out.read(Float.self, count: rowsPerExpert))
+    }
+
+    /// `moe_combine`: the weighted sum of the selected experts' outputs, before the residual.
+    public func moeCombine(usedCount: Int, count: Int, seed: UInt64 = 1) throws -> ParityResult {
+        var random = ParityRandom(seed: seed)
+        let outputs = random.floats(usedCount * count)
+        let weights = random.floats(usedCount, scale: 0.2)
+        let outputsBuffer = try upload(outputs)
+        let weightsBuffer = try upload(weights)
+        let out = try empty(floats: count)
+        let step = try encoder()
+        step.moeCombine(expertOutputs: outputsBuffer, weights: weightsBuffer, weightsOffset: 0,
+                        usedCount: usedCount, count: count, into: out)
+        try step.finish()
+        let expected = (0..<count).map { feature in
+            (0..<usedCount).reduce(0.0) { $0 + Double(weights[$1]) * Double(outputs[$1 * count + feature]) }
+        }
+        return result("moe_combine", "\(usedCount) experts of \(count) features", expected: expected.map(Float.init),
+                      actual: out.read(Float.self, count: count))
+    }
+
     /// `swiglu`.
     public func swiglu(count: Int, seed: UInt64 = 1) throws -> ParityResult {
         var random = ParityRandom(seed: seed)
@@ -308,6 +385,12 @@ public struct KernelParity {
         }
         results.append(try swiglu(count: 1536))
         results.append(try addResidual(count: 576))
+        results.append(try moeRouterTopK(expertCount: 64, usedCount: 8))
+        results.append(try moeRouterTopK(expertCount: 4, usedCount: 2, renormalize: true, scale: 3))
+        for type in [GGMLType.f32, .f16, .bf16, .q8_0] {
+            results.append(try gemvExperts(type: type, experts: 4, rowsPerExpert: 64, columns: 128, slot: 2))
+        }
+        results.append(try moeCombine(usedCount: 3, count: 576))
         return results
     }
 

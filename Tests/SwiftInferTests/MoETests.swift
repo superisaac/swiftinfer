@@ -180,16 +180,15 @@ struct MoETests {
         #expect(abs(Double(traffic.weightBytes) / 1e9 - 1.259) < 0.001)
     }
 
-    @Test("a mixture-of-experts file is refused by the Metal backend by name, before a token runs (M8 owns it)")
-    func metalRefusesMoE() throws {
-        let file = try TinyModel(Self.tiny).file()
-        let weights = try ModelWeights(file: file)
-        do {
-            _ = try MetalModel(weights: weights, capacity: 8)
-            Issue.record("the Metal backend accepted a mixture-of-experts model it cannot run")
-        } catch MetalError.unsupported(let message) {
-            #expect(message.contains("mixture-of-experts") && message.contains("M8"))
-        }
+    @Test("M8 · a mixture-of-experts file runs on the Metal backend: one step's logits are the CPU model's")
+    func metalRunsMoE() throws {
+        let weights = try TinyModel(Self.tiny).weights()
+        var cpu = try CPUModel(weights: weights, capacity: 8)
+        let gpu = try MetalModel(weights: weights, capacity: 8)
+        let expected = try cpu.step(token: 3, position: 0)
+        let actual = try gpu.step(token: 3, position: 0)
+        #expect(actual.count == expected.count && actual.maxDifference(from: expected) < 1e-4)
+        #expect(argmax(actual) == argmax(expected))
     }
 
     @Test("--trace-moe records every layer's route, with the position, and the histogram counts the selections")

@@ -37,18 +37,22 @@ extension GGMLType {
 struct KernelSet {
     private let embedPipelines: [GGMLType: MTLComputePipelineState]
     private let gemvPipelines: [GGMLType: MTLComputePipelineState]
-    let rmsNorm, ropeNorm, ropeNeox, kvAppend, attention, swiglu, addResidual: MTLComputePipelineState
+    private let gemvExperts: [GGMLType: MTLComputePipelineState]
+    let rmsNorm, ropeNorm, ropeNeox, kvAppend, attention, swiglu, addResidual, moeRouter, moeCombine: MTLComputePipelineState
 
     init(context: MetalContext) throws {
         var embed: [GGMLType: MTLComputePipelineState] = [:]
         var gemv: [GGMLType: MTLComputePipelineState] = [:]
+        var experts: [GGMLType: MTLComputePipelineState] = [:]
         for type in GGMLType.allCases {
             guard let suffix = type.kernelSuffix else { continue }
             embed[type] = try context.pipeline("embed_row_" + suffix)
             gemv[type] = try context.pipeline("gemv_" + suffix)
+            experts[type] = try context.pipeline("gemv_" + suffix + "_experts")
         }
         embedPipelines = embed
         gemvPipelines = gemv
+        gemvExperts = experts
         rmsNorm = try context.pipeline("rmsnorm")
         ropeNorm = try context.pipeline("rope_norm")
         ropeNeox = try context.pipeline("rope_neox")
@@ -56,6 +60,8 @@ struct KernelSet {
         attention = try context.pipeline("attention_decode")
         swiglu = try context.pipeline("swiglu")
         addResidual = try context.pipeline("add_residual")
+        moeRouter = try context.pipeline("moe_router_topk")
+        moeCombine = try context.pipeline("moe_combine")
     }
 
     func embed(for type: GGMLType) throws -> MTLComputePipelineState {
@@ -65,6 +71,11 @@ struct KernelSet {
 
     func gemv(for type: GGMLType) throws -> MTLComputePipelineState {
         guard let pipeline = gemvPipelines[type] else { throw MetalError.unsupported(Self.unsupportedMessage(type)) }
+        return pipeline
+    }
+
+    func gemvExperts(for type: GGMLType) throws -> MTLComputePipelineState {
+        guard let pipeline = gemvExperts[type] else { throw MetalError.unsupported(Self.unsupportedMessage(type)) }
         return pipeline
     }
 
@@ -129,9 +140,14 @@ public final class StepEncoder {
     /// In capture mode: runs everything so far, copies out `count` floats of `buffer` under `name`, and goes on in a new command
     /// buffer. Without a capture closure: nothing.
     public func checkpoint(_ name: String, _ buffer: MTLBuffer, count: Int) throws {
+        try checkpoint(name, buffer, byteOffset: 0, count: count)
+    }
+
+    /// A capture of `count` floats starting `byteOffset` bytes into the buffer (a layer's slot of a shared MoE buffer).
+    public func checkpoint(_ name: String, _ buffer: MTLBuffer, byteOffset: Int, count: Int) throws {
         guard let capture else { return }
         try commitAndWait()
-        capture(name, buffer.read(Float.self, count: count))
+        capture(name, buffer.read(Float.self, count: count, byteOffset: byteOffset))
         (commandBuffer, encoder) = try Self.begin(context)
     }
 
@@ -161,6 +177,7 @@ public final class StepEncoder {
     }
 
     private func bind(_ buffer: MTLBuffer, _ index: Int) { encoder.setBuffer(buffer, offset: 0, index: index) }
+    private func bind(_ buffer: MTLBuffer, offset: Int, _ index: Int) { encoder.setBuffer(buffer, offset: offset, index: index) }
     private func bind(_ weight: WeightBinding, _ index: Int) { encoder.setBuffer(weight.buffer, offset: weight.offset, index: index) }
 
     private func require(_ buffer: MTLBuffer, floats: Int, _ what: String) {
@@ -305,6 +322,77 @@ public final class StepEncoder {
         (visible * MemoryLayout<Float>.stride + 15) / 16 * 16
     }
 
+    /// Routes one token: softmax over `expertCount`, then `usedCount` rounds of arg-max, ties to the lower id (plan 4.4).
+    /// `ids` and `weights` are bound at the layer's slot, so every layer's decision stays in the same buffers.
+    public func moeRouterTopK(
+        logits: MTLBuffer, ids: MTLBuffer, idsOffset: Int, weights: MTLBuffer, weightsOffset: Int,
+        expertCount: Int, usedCount: Int, renormalize: Bool, scale: Float
+    ) {
+        precondition(expertCount >= 1 && usedCount >= 1 && usedCount <= expertCount, "bad top-k shape")
+        require(logits, floats: expertCount, "router logits")
+        dispatchCount += 1
+        encoder.setComputePipelineState(kernels.moeRouter)
+        bind(logits, 0)
+        bind(ids, offset: idsOffset, 1)
+        bind(weights, offset: weightsOffset, 2)
+        setCount(expertCount, 3)
+        setCount(usedCount, 4)
+        setCount(renormalize ? 1 : 0, 5)
+        setFloat(scale, 6)
+        encoder.setThreadgroupMemoryLength((expertCount * MemoryLayout<Float>.stride + 15) / 16 * 16, index: 0)
+        encoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+    }
+
+    /// One expert's GEMV: the same kernel as `gemv`, with the expert id read on the GPU and `slabBytes` between experts.
+    public func gemvExperts(
+        _ weight: WeightBinding, x: MTLBuffer, xOffset: Int, into y: MTLBuffer, yOffset: Int, ids: MTLBuffer, idsOffset: Int,
+        slot: Int, slabBytes: Int, rowsPerExpert: Int
+    ) throws {
+        let pipeline = try kernels.gemvExperts(for: weight.type)
+        precondition(slot >= 0 && slot <= Int(UInt32.max) && slabBytes > 0 && rowsPerExpert > 0, "bad expert arguments")
+        require(x, floats: weight.columns, "expert input")
+        dispatchCount += 1
+        encoder.setComputePipelineState(pipeline)
+        bind(weight, 0)
+        bind(x, offset: xOffset, 1)
+        bind(y, offset: yOffset, 2)
+        setCount(rowsPerExpert, 3)
+        setCount(weight.columns, 4)
+        bind(ids, offset: idsOffset, 5)
+        setCount(slot, 6)
+        var slab = UInt64(slabBytes)
+        encoder.setBytes(&slab, length: MemoryLayout<UInt64>.size, index: 7)
+        let groups = (rowsPerExpert + Self.gemvRowsPerGroup - 1) / Self.gemvRowsPerGroup
+        encoder.dispatchThreadgroups(
+            MTLSize(width: groups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32 * Self.gemvRowsPerGroup, height: 1, depth: 1))
+    }
+
+    /// `out = Σ weights[k] · expertOutputs[k]`, the MoE branch before the residual add.
+    public func moeCombine(
+        expertOutputs: MTLBuffer, weights: MTLBuffer, weightsOffset: Int, usedCount: Int, count: Int, into out: MTLBuffer
+    ) {
+        require(expertOutputs, floats: usedCount * count, "expert outputs")
+        require(out, floats: count, "MoE output")
+        dispatchCount += 1
+        encoder.setComputePipelineState(kernels.moeCombine)
+        bind(expertOutputs, 0)
+        bind(weights, offset: weightsOffset, 1)
+        bind(out, 2)
+        setCount(count, 3)
+        setCount(usedCount, 4)
+        dispatch(kernels.moeCombine, elements: count)
+    }
+
+    /// A capture of the router's ids, which are UInt32 in the buffer and Float in the capture list.
+    public func checkpointIDs(_ name: String, _ buffer: MTLBuffer, offset: Int, count: Int) throws {
+        guard let capture else { return }
+        try commitAndWait()
+        let ids = buffer.read(UInt32.self, count: count, byteOffset: offset)
+        capture(name, ids.map { Float($0) })
+        (commandBuffer, encoder) = try Self.begin(context)
+    }
+
     /// `out = silu(gate) * up` (course P008).
     public func swiglu(gate: MTLBuffer, up: MTLBuffer, into out: MTLBuffer, count: Int) {
         require(gate, floats: count, "gate")
@@ -314,6 +402,19 @@ public final class StepEncoder {
         bind(gate, 0)
         bind(up, 1)
         bind(out, 2)
+        setCount(count, 3)
+        dispatch(kernels.swiglu, elements: count)
+    }
+
+    /// `out[outOffset...] = silu(gate) * up`, for one expert's slot of a shared buffer.
+    public func swiglu(gate: MTLBuffer, up: MTLBuffer, into out: MTLBuffer, outOffset: Int, count: Int) {
+        require(gate, floats: count, "gate")
+        require(up, floats: count, "up")
+        dispatchCount += 1
+        encoder.setComputePipelineState(kernels.swiglu)
+        bind(gate, 0)
+        bind(up, 1)
+        bind(out, offset: outOffset, 2)
         setCount(count, 3)
         dispatch(kernels.swiglu, elements: count)
     }
