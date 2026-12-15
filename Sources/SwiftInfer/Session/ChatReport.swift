@@ -33,6 +33,7 @@ public struct ChatTranscriptEntry: Equatable, Sendable {
     public let promptTokens: Int
     public let cachedTokens: Int
     public var prefilledTokens: Int { promptTokens - cachedTokens }
+    public let completionTokens: Int
     public let finishReason: FinishReason
     public let prefillSeconds: Double
     public let decodeSeconds: Double
@@ -93,7 +94,8 @@ public func runChat(
             emit(result.reply + "\n")
             let entry = ChatTranscriptEntry(
                 turn: turn, userText: raw, reply: result.reply, promptTokens: result.promptTokens,
-                cachedTokens: result.cachedTokens, finishReason: result.result.finishReason,
+                cachedTokens: result.cachedTokens, completionTokens: result.result.completionTokens,
+                finishReason: result.result.finishReason,
                 prefillSeconds: result.result.prefillSeconds, decodeSeconds: result.result.decodeSeconds,
                 decodeSteps: result.result.decodeSteps)
             entries.append(entry)

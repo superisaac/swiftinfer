@@ -4,7 +4,7 @@ An educational LLM inference engine in Swift and Metal. It loads **GGUF** files 
 
 - **Models:** SmolLM2-135M-Instruct (dense `llama`, Q8_0) and OLMoE-1B-7B-0924-Instruct (MoE `olmoe`, 64 experts top-8, Q8_0 and Q4_0/Q6_K).
 - **Backends:** `--backend cpu` (the oracle, Double accumulation) and `--backend metal` (weights memory-mapped, one command buffer per forward pass).
-- **Features:** tokenizer (byte-level BPE), prefill/decode, seeded sampling, prefix reuse, `chat` with the models' own templates, KV-cache ablation, MoE routing trace, kernel and whole-model parity checks, a roofline command, continuous batching across KV cache slots on the server, batched GPU kernels with bit-identical rows, `bench --batch`, and Metal validation/twin gates.
+- **Features:** tokenizer (byte-level BPE), prefill/decode, seeded sampling, prefix reuse, `chat` with the models' own templates, an interactive `repl` that streams replies token by token, KV-cache ablation, MoE routing trace, kernel and whole-model parity checks, a roofline command, continuous batching across KV cache slots on the server, batched GPU kernels with bit-identical rows, `bench --batch`, and Metal validation/twin gates.
 
 The plan, design decisions, milestone results and limitations are in [`docs/plans/initiative.md`](docs/plans/initiative.md). The capstone report (measurements, methodology, explicit limitations) is [`docs/CAPSTONE.md`](docs/CAPSTONE.md).
 
@@ -30,10 +30,10 @@ scripts/fetch-models.sh get smollm2-135m-q8   # 138 MiB, size and SHA-256 verifi
 .build/release/swiftinfer generate models/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "Once upon a time" --max-tokens 32 --backend metal
 
-scripts/test.sh                               # import checks, then 560 tests in 58 suites
+scripts/test.sh                               # import checks, then 565 tests in 59 suites
 ```
 
-The walkthrough was run from a fresh clone after M12: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed 481 tests in 50 suites (the tests that need the large OLMoE files skip with a visible message until those files are fetched). The same clone then served the HTTP endpoints, and the optional OpenAI SDK smoke test passed. With M13's batching the current suite is **560 tests in 58 suites** and `swiftinfer check` runs **84 kernel checks** (40 single-token + 44 batch).
+The walkthrough was run from a fresh clone after M12: the download verified, the build took under 20 s, both backends wrote byte-identical text, `swiftinfer check` passed all 40 kernel checks, and `scripts/test.sh` passed 481 tests in 50 suites (the tests that need the large OLMoE files skip with a visible message until those files are fetched). The same clone then served the HTTP endpoints, and the optional OpenAI SDK smoke test passed. With M13's batching and M14's streaming REPL the current suite is **565 tests in 59 suites** and `swiftinfer check` runs **84 kernel checks** (40 single-token + 44 batch).
 
 The optional MoE models and the other commands:
 
@@ -47,6 +47,8 @@ scripts/fetch-models.sh headers olmoe-q8 olmoe-q4   # only the 2 MiB headers, fo
 .build/release/swiftinfer generate FILE --prompt TEXT [--max-tokens N] [--backend cpu|metal]
             [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--trace-moe]
 .build/release/swiftinfer chat FILE [--preset smollm2|olmoe] [--max-tokens N] [--ctx N] [--backend cpu|metal]
+.build/release/swiftinfer repl FILE [--preset smollm2|olmoe] [--max-tokens N] [--ctx N] [--backend cpu|metal]
+            [--temp T] [--top-k K] [--top-p P] [--seed S] [--no-kv-cache] [--system TEXT]
 .build/release/swiftinfer bench FILE [--tokens N] [--backend cpu|metal] [--ctx N]
             [--kv-layout headMajor|tokenMajor] [--ablation] [--ablation-sizes 64,256,1024]
             [--batch 1,2,4,8,16] [--prefill-tokens N]
@@ -56,7 +58,7 @@ scripts/fetch-models.sh headers olmoe-q8 olmoe-q4   # only the 2 MiB headers, fo
 .build/release/swiftinfer shader-source
 ```
 
-`serve` exposes the same engine over HTTP: `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/responses`, each JSON or SSE, loopback by default, optional `--api-key`, no TLS. Requests that arrive together share forward passes: `--slots` sets the concurrent requests (default 4 on Metal, 1 on the CPU), each in a KV cache slot of `--ctx` positions; `--batch-tokens` caps the tokens in one pass (default 32) and `--prefill-chunk` the prompt tokens of one request per pass (default 16). Requests beyond the slots wait in a FIFO queue. It is a local development server, not a hardened one; `scripts/sdk-smoke/` checks it with the official OpenAI Python SDK. `generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped, modeled cache reads) to standard error, so the output is a pipeline. `chat` reads one user message per line from standard input, writes replies to standard output, and a per-turn report (tokens reused and prefilled) to standard error; `/exit` quits and `/reset` forgets the conversation and the cache. `--no-kv-cache` is the ablation; `--trace-moe` prints every layer's selected experts, their weights, and an expert-usage histogram. `bench --batch` times B sequences decoding in one forward pass against the single-token step, checks each sequence generates what it generates alone, and times prefill in chunks with the last token's logits compared bit for bit.
+`serve` exposes the same engine over HTTP: `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/responses`, each JSON or SSE, loopback by default, optional `--api-key`, no TLS. Requests that arrive together share forward passes: `--slots` sets the concurrent requests (default 4 on Metal, 1 on the CPU), each in a KV cache slot of `--ctx` positions; `--batch-tokens` caps the tokens in one pass (default 32) and `--prefill-chunk` the prompt tokens of one request per pass (default 16). Requests beyond the slots wait in a FIFO queue. It is a local development server, not a hardened one; `scripts/sdk-smoke/` checks it with the official OpenAI Python SDK. `generate` writes the text to standard output and a report (cache size, prefill and decode speed, why it stopped, modeled cache reads) to standard error, so the output is a pipeline. `chat` reads one user message per line from standard input, writes replies to standard output, and a per-turn report (tokens reused and prefilled) to standard error; `/exit` quits and `/reset` forgets the conversation and the cache. `repl` is the interactive, ollama-like companion: every reply is streamed to standard output token by token, `"""` toggles multiline input, `/help`, `/show`, `/set KEY VALUE`, `/clear` and `/bye` are commands, and prompts and per-turn statistics go to standard error (prompts only when standard input is a terminal). `--no-kv-cache` is the ablation; `--trace-moe` prints every layer's selected experts, their weights, and an expert-usage histogram. `bench --batch` times B sequences decoding in one forward pass against the single-token step, checks each sequence generates what it generates alone, and times prefill in chunks with the last token's logits compared bit for bit.
 
 ## Measured on this machine
 
@@ -109,6 +111,7 @@ One chapter per milestone, each tracing one token through the code and the decis
 | [`10-http-server`](docs/guide/10-http-server.md) | Sockets, HTTP/1.1, the parameter policy, Chat Completions, SSE, stop strings |
 | [`11-responses-api`](docs/guide/11-responses-api.md) | The Responses object, its nine-event stream, statelessness |
 | [`12-batching`](docs/guide/12-batching.md) | KV slots, batch kernels and function-constant tiles, continuous batching, the engine thread, `bench --batch` |
+| [`13-repl`](docs/guide/13-repl.md) | Streaming replies, the command set, multiline input, prompts versus pipes |
 | [`CAPSTONE.md`](docs/CAPSTONE.md) | The capstone report: what was built, what was measured, what is not |
 
 ## Limitations

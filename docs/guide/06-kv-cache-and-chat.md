@@ -133,6 +133,8 @@ What the tests deliberately do **not** assert is that one run is faster than ano
 - **A half-written accessor** in the first `ChatTranscriptEntry` (the decode-step count) was caught by the report test before the chapter was written.
 - **A cold comparison made the suite 16 seconds slower** until it compared one token instead of a whole reply; the test now pays for one cold prefill rather than seven cold recomputes.
 
+M14 adds a streaming interactive companion, `swiftinfer repl`, on the same `ChatConversation`; chapter 13 covers it.
+
 ## Not covered yet
 
 - An F16 KV cache (P028) was optional and is not built; the cache is F32 (D7).

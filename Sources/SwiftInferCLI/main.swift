@@ -52,6 +52,13 @@ Usage:
                                     standard output, and a per-turn report (tokens reused and prefilled) to standard error.
                                     A blank line is ignored; /exit quits; /reset forgets the conversation and the cache.
                                     The preset is inferred from the architecture; --preset overrides it.
+  swiftinfer repl FILE [--preset smollm2|olmoe] [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K]
+                      [--top-p P] [--seed S] [--ctx N] [--no-kv-cache] [--system TEXT]
+                                    An interactive, ollama-like REPL: each line is a user message and the reply streams to
+                                    standard output token by token. A line of \"\"\" opens and closes multiline input.
+                                    /help lists the commands (/show, /set KEY VALUE, /clear, /bye). Prompts are written to
+                                    standard error only when standard input is a terminal; statistics go to standard error.
+                                    --system TEXT sets a system message, kept across /clear.
   swiftinfer check [FILE] [--prompt TEXT] [--tokens N]
                                     Parity of every Metal kernel with its CPU function on random data. With FILE, also the
                                     first N tokens (default 8) of a prompt through both models, every named intermediate
@@ -346,6 +353,58 @@ case "chat":
             path: path, options: options,
             readLine: { readLine(strippingNewline: true) },
             emit: { FileHandle.standardOutput.write(Data($0.utf8)) },
+            report: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) })
+    } catch {
+        fail("\(error)")
+    }
+
+case "repl":
+    var reader = ArgumentReader(Array(arguments.dropFirst()))
+    var path: String?
+    var options = ReplOptions()
+    while let argument = reader.next() {
+        switch argument {
+        case "--preset":
+            let name = reader.value(for: argument)
+            guard let preset = ChatPreset(rawValue: name) else {
+                fail("--preset must be one of \(ChatPreset.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.preset = preset
+        case "--max-tokens": options.maxTokens = reader.integer(for: argument)
+        case "--temp": options.sampling.temperature = reader.number(for: argument)
+        case "--top-k":
+            let value = reader.integer(for: argument)
+            options.sampling.topK = value == 0 ? nil : value
+        case "--top-p": options.sampling.topP = reader.number(for: argument)
+        case "--seed":
+            let text = reader.value(for: argument)
+            guard let seed = UInt64(text) else { fail("--seed needs a non-negative whole number, but got '\(text)'.") }
+            options.sampling.seed = seed
+        case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--no-kv-cache": options.usesCache = false
+        case "--system": options.system = reader.value(for: argument)
+        case "--backend":
+            let name = reader.value(for: argument)
+            guard let kind = BackendKind(rawValue: name) else {
+                fail("--backend must be one of \(BackendKind.allCases.map(\.rawValue).joined(separator: ", ")), but got '\(name)'.")
+            }
+            options.backend = kind
+        case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for repl. Run 'swiftinfer help'.")
+        default:
+            if path != nil { fail("repl takes one file, but got '\(path!)' and '\(argument)'.") }
+            path = argument
+        }
+    }
+    guard let path else { fail("repl needs a GGUF file: swiftinfer repl FILE") }
+    let interactive = isatty(STDIN_FILENO) != 0
+    do {
+        _ = try runRepl(
+            path: path, options: options,
+            readLine: { readLine(strippingNewline: true) },
+            emit: { FileHandle.standardOutput.write(Data($0.utf8)) },
+            prompt: { marker in
+                if interactive { FileHandle.standardError.write(Data(marker.utf8)) }
+            },
             report: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) })
     } catch {
         fail("\(error)")
