@@ -109,16 +109,34 @@ public final class MetalContext {
         }.joined(separator: "\n")
     }
 
-    /// A compute pipeline for the named kernel, built once and cached.
+    /// A compute pipeline for the named kernel, built once and cached. A kernel that reads a function constant is built with none set,
+    /// which is what its default means (`GEMV_TILE` in Common.metal): Metal refuses to build a pipeline from such a kernel unless it
+    /// is made through `makeFunction(name:constantValues:)`, even when the set of values is empty.
     public func pipeline(_ name: String) throws -> MTLComputePipelineState {
-        if let cached = pipelineCache[name] { return cached }
-        guard let function = library.makeFunction(name: name) else { throw MetalError.functionMissing(name) }
+        try buildPipeline(name, constant: nil)
+    }
+
+    /// A compute pipeline for the named kernel with its function constant 0 (a `uint`) set to `value`, built once per name and value.
+    /// The compiler sees the value as a number and specializes the kernel for it: `GEMV_TILE` in Common.metal is the one use so far.
+    /// A kernel that does not read constant 0 is built as `pipeline(_:)` builds it.
+    public func pipeline(_ name: String, constant value: UInt32) throws -> MTLComputePipelineState {
+        try buildPipeline(name, constant: value)
+    }
+
+    private func buildPipeline(_ name: String, constant: UInt32?) throws -> MTLComputePipelineState {
+        let key = constant.map { "\(name)#\($0)" } ?? name
+        if let cached = pipelineCache[key] { return cached }
+        guard library.functionNames.contains(name) else { throw MetalError.functionMissing(name) }
+        let values = MTLFunctionConstantValues()
+        if var argument = constant { values.setConstantValue(&argument, type: .uint, index: 0) }
+        let label = constant.map { "\(name) (constant \($0))" } ?? name
         do {
+            let function = try library.makeFunction(name: name, constantValues: values)
             let pipeline = try device.makeComputePipelineState(function: function)
-            pipelineCache[name] = pipeline
+            pipelineCache[key] = pipeline
             return pipeline
         } catch {
-            throw MetalError.pipelineFailed(function: name, reason: "\(error)")
+            throw MetalError.pipelineFailed(function: label, reason: "\(error)")
         }
     }
 

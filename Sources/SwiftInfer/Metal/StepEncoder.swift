@@ -52,25 +52,54 @@ extension GGMLType {
 }
 
 /// Every compute pipeline of the decoder, built once.
+/// A batched GEMV pipeline is found by weight format and tile.
+private struct GemvBatchKey: Hashable {
+    let type: GGMLType
+    let tile: Int
+}
+
 struct KernelSet {
     private let embedPipelines: [GGMLType: MTLComputePipelineState]
     private let gemvPipelines: [GGMLType: MTLComputePipelineState]
     private let gemvExperts: [GGMLType: MTLComputePipelineState]
+    private let embedBatchPipelines: [GGMLType: MTLComputePipelineState]
+    /// `gemv_*_batch` of every format at every tile (`StepEncoder.gemvTiles`). The tile is a function constant (GEMV_TILE in
+    /// Common.metal), so each tile of each format is a pipeline of its own.
+    private let gemvBatchPipelines: [GemvBatchKey: MTLComputePipelineState]
+    private let gemvExpertsBatchPipelines: [GGMLType: MTLComputePipelineState]
     let rmsNorm, ropeNorm, ropeNeox, kvAppend, attention, swiglu, addResidual, moeRouter, moeCombine: MTLComputePipelineState
+    /// The batch versions of the kernels above that have a row index (M13; Batch.metal). `swiglu` and `addResidual` need none.
+    let rmsNormBatch, ropeNormBatch, ropeNeoxBatch, kvAppendBatch, attentionBatch, gatherRows, moeRouterBatch, moeCombineBatch:
+        MTLComputePipelineState
 
     init(context: MetalContext) throws {
         var embed: [GGMLType: MTLComputePipelineState] = [:]
         var gemv: [GGMLType: MTLComputePipelineState] = [:]
         var experts: [GGMLType: MTLComputePipelineState] = [:]
+        var embedBatch: [GGMLType: MTLComputePipelineState] = [:]
+        var gemvBatch: [GemvBatchKey: MTLComputePipelineState] = [:]
+        var expertsBatch: [GGMLType: MTLComputePipelineState] = [:]
         for type in GGMLType.allCases {
             guard let suffix = type.kernelSuffix else { continue }
-            if type.hasEmbedKernel { embed[type] = try context.pipeline("embed_row_" + suffix) }
+            if type.hasEmbedKernel {
+                embed[type] = try context.pipeline("embed_row_" + suffix)
+                embedBatch[type] = try context.pipeline("embed_row_" + suffix + "_batch")
+            }
             gemv[type] = try context.pipeline("gemv_" + suffix)
-            if type.hasExpertKernel { experts[type] = try context.pipeline("gemv_" + suffix + "_experts") }
+            for tile in StepEncoder.gemvTiles {
+                gemvBatch[GemvBatchKey(type: type, tile: tile)] = try context.pipeline("gemv_" + suffix + "_batch", constant: UInt32(tile))
+            }
+            if type.hasExpertKernel {
+                experts[type] = try context.pipeline("gemv_" + suffix + "_experts")
+                expertsBatch[type] = try context.pipeline("gemv_" + suffix + "_experts_batch")
+            }
         }
         embedPipelines = embed
         gemvPipelines = gemv
         gemvExperts = experts
+        embedBatchPipelines = embedBatch
+        gemvBatchPipelines = gemvBatch
+        gemvExpertsBatchPipelines = expertsBatch
         rmsNorm = try context.pipeline("rmsnorm")
         ropeNorm = try context.pipeline("rope_norm")
         ropeNeox = try context.pipeline("rope_neox")
@@ -80,6 +109,14 @@ struct KernelSet {
         addResidual = try context.pipeline("add_residual")
         moeRouter = try context.pipeline("moe_router_topk")
         moeCombine = try context.pipeline("moe_combine")
+        rmsNormBatch = try context.pipeline("rmsnorm_batch")
+        ropeNormBatch = try context.pipeline("rope_norm_batch")
+        ropeNeoxBatch = try context.pipeline("rope_neox_batch")
+        kvAppendBatch = try context.pipeline("kv_append_batch")
+        attentionBatch = try context.pipeline("attention_batch")
+        gatherRows = try context.pipeline("gather_rows")
+        moeRouterBatch = try context.pipeline("moe_router_topk_batch")
+        moeCombineBatch = try context.pipeline("moe_combine_batch")
     }
 
     func embed(for type: GGMLType) throws -> MTLComputePipelineState {
@@ -99,6 +136,28 @@ struct KernelSet {
         return pipeline
     }
 
+    func embedBatch(for type: GGMLType) throws -> MTLComputePipelineState {
+        guard let pipeline = embedBatchPipelines[type] else {
+            throw MetalError.unsupported("\(type.name) has no embedding-row kernel; Q6_K is an output-head format here")
+        }
+        return pipeline
+    }
+
+    func gemvBatch(for type: GGMLType, tile: Int) throws -> MTLComputePipelineState {
+        guard StepEncoder.gemvTiles.contains(tile) else {
+            throw MetalError.invalidArgument("a batched GEMV takes a tile of \(StepEncoder.gemvTiles) vectors, not \(tile)")
+        }
+        guard let pipeline = gemvBatchPipelines[GemvBatchKey(type: type, tile: tile)] else {
+            throw MetalError.unsupported(Self.unsupportedMessage(type))
+        }
+        return pipeline
+    }
+
+    func gemvExpertsBatch(for type: GGMLType) throws -> MTLComputePipelineState {
+        guard let pipeline = gemvExpertsBatchPipelines[type] else { throw MetalError.unsupported(Self.unsupportedMessage(type)) }
+        return pipeline
+    }
+
     static func unsupportedMessage(_ type: GGMLType) -> String {
         "the Metal backend has no kernel for \(type.name) weights; it reads F32, F16, BF16, Q8_0, Q4_0 and Q6_K (Q4_K and Q5_K are the M9 stretch)"
     }
@@ -106,17 +165,18 @@ struct KernelSet {
 
 public final class StepEncoder {
     private let context: MetalContext
-    private let kernels: KernelSet
+    let kernels: KernelSet
     private var commandBuffer: MTLCommandBuffer
-    private var encoder: MTLComputeCommandEncoder
+    /// The compute encoder of the current command buffer. Internal: the batch kernels (StepEncoder+Batch.swift) encode through it.
+    var encoder: MTLComputeCommandEncoder
     private let capture: CaptureHandler?
     private var finished = false
     /// How many kernels were dispatched, for the report and the tests.
-    public private(set) var dispatchCount = 0
+    public internal(set) var dispatchCount = 0
     /// The GPU's own clock for the command buffers committed so far (more than one only in capture mode).
     public private(set) var gpuSeconds = 0.0
 
-    /// Rows of the output that one threadgroup of a GEMV computes (`GEMV_ROWS_PER_GROUP` in Gemv.metal).
+    /// Rows of the output that one threadgroup of a GEMV computes (`GEMV_ROWS_PER_GROUP` in Common.metal).
     static let gemvRowsPerGroup = 4
     /// Threads per threadgroup of the attention kernel; any multiple of 32 works.
     static let attentionThreads = 128
@@ -185,27 +245,27 @@ public final class StepEncoder {
 
     // MARK: Argument helpers
 
-    private func setCount(_ value: Int, _ index: Int) {
+    func setCount(_ value: Int, _ index: Int) {
         precondition(value >= 0 && value <= Int(UInt32.max), "a kernel argument must fit in 32 bits (byte offsets are not passed this way)")
         var argument = UInt32(value)
         encoder.setBytes(&argument, length: MemoryLayout<UInt32>.size, index: index)
     }
 
-    private func setFloat(_ value: Float, _ index: Int) {
+    func setFloat(_ value: Float, _ index: Int) {
         var argument = value
         encoder.setBytes(&argument, length: MemoryLayout<Float>.size, index: index)
     }
 
-    private func bind(_ buffer: MTLBuffer, _ index: Int) { encoder.setBuffer(buffer, offset: 0, index: index) }
-    private func bind(_ buffer: MTLBuffer, offset: Int, _ index: Int) { encoder.setBuffer(buffer, offset: offset, index: index) }
-    private func bind(_ weight: WeightBinding, _ index: Int) { encoder.setBuffer(weight.buffer, offset: weight.offset, index: index) }
+    func bind(_ buffer: MTLBuffer, _ index: Int) { encoder.setBuffer(buffer, offset: 0, index: index) }
+    func bind(_ buffer: MTLBuffer, offset: Int, _ index: Int) { encoder.setBuffer(buffer, offset: offset, index: index) }
+    func bind(_ weight: WeightBinding, _ index: Int) { encoder.setBuffer(weight.buffer, offset: weight.offset, index: index) }
 
-    private func require(_ buffer: MTLBuffer, floats: Int, _ what: String) {
+    func require(_ buffer: MTLBuffer, floats: Int, _ what: String) {
         precondition(buffer.length >= floats * MemoryLayout<Float>.stride, "the \(what) buffer holds fewer than \(floats) floats")
     }
 
     /// One thread per element.
-    private func dispatch(_ pipeline: MTLComputePipelineState, elements: Int) {
+    func dispatch(_ pipeline: MTLComputePipelineState, elements: Int) {
         dispatchCount += 1
         let width = max(1, min(256, pipeline.maxTotalThreadsPerThreadgroup, elements))
         encoder.dispatchThreads(

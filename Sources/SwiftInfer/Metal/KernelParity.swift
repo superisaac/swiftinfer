@@ -84,7 +84,7 @@ struct ParityRandom {
 public struct KernelParity {
     public let context: MetalContext
     public var tolerance: CaptureTolerance
-    private let kernels: KernelSet
+    let kernels: KernelSet
 
     public init(context: MetalContext, tolerance: CaptureTolerance = .standard) throws {
         self.context = context
@@ -94,31 +94,31 @@ public struct KernelParity {
 
     // MARK: Plumbing
 
-    private func encoder() throws -> StepEncoder { try StepEncoder(context: context, kernels: kernels) }
+    func encoder() throws -> StepEncoder { try StepEncoder(context: context, kernels: kernels) }
 
-    private func upload(_ values: [Float]) throws -> MTLBuffer {
+    func upload(_ values: [Float]) throws -> MTLBuffer {
         let buffer = try context.makeBuffer(length: max(values.count, 1) * MemoryLayout<Float>.stride)
         buffer.write(values)
         return buffer
     }
 
-    private func empty(floats count: Int) throws -> MTLBuffer {
+    func empty(floats count: Int) throws -> MTLBuffer {
         try context.makeBuffer(length: max(count, 1) * MemoryLayout<Float>.stride)
     }
 
     /// A weight matrix as the file would present it: the bytes in a buffer, `offset` bytes in.
-    private func upload(_ bytes: [UInt8], type: GGMLType, rows: Int, columns: Int, offset: Int) throws -> WeightBinding {
+    func upload(_ bytes: [UInt8], type: GGMLType, rows: Int, columns: Int, offset: Int) throws -> WeightBinding {
         let buffer = try context.makeBuffer(length: offset + bytes.count)
         buffer.write(bytes, atByte: offset)
         return WeightBinding(buffer: buffer, offset: offset, type: type, rows: rows, columns: columns)
     }
 
-    private func result(_ kernel: String, _ shape: String, expected: [Float], actual: [Float]) -> ParityResult {
+    func result(_ kernel: String, _ shape: String, expected: [Float], actual: [Float]) -> ParityResult {
         ParityResult(kernel: kernel, shape: shape, difference: CaptureDifference(
             name: kernel, reference: expected, candidate: actual, tolerance: tolerance))
     }
 
-    private func suffix(_ type: GGMLType) -> String { type.kernelSuffix ?? type.name.lowercased() }
+    func suffix(_ type: GGMLType) -> String { type.kernelSuffix ?? type.name.lowercased() }
 
     // MARK: Kernels
 
@@ -409,12 +409,13 @@ public struct KernelParity {
             results.append(try gemvExperts(type: type, experts: 4, rowsPerExpert: 64, columns: 128, slot: 2))
         }
         results.append(try moeCombine(usedCount: 3, count: 576))
+        results += try batchSuite()
         return results
     }
 
     // MARK: Helpers
 
-    private func gammaBytes(_ values: [Float]) -> [UInt8] {
+    func gammaBytes(_ values: [Float]) -> [UInt8] {
         values.flatMap { value -> [UInt8] in
             let bits = value.bitPattern
             return [UInt8(truncatingIfNeeded: bits), UInt8(truncatingIfNeeded: bits >> 8),
@@ -423,7 +424,7 @@ public struct KernelParity {
     }
 
     /// A row size that must exist: the columns are a whole number of blocks.
-    private func required(_ value: Int?) throws -> Int {
+    func required(_ value: Int?) throws -> Int {
         guard let value else { throw MetalError.invalidArgument("the number of columns is not a whole number of blocks of this format") }
         return value
     }

@@ -117,6 +117,9 @@ enum LaunchGrid {
     case threads(width: Int, height: Int = 1, group: MTLSize)
     /// `dispatchThreadgroups`: this many threadgroups of this many threads, with `threadgroupMemory` bytes of memory at index 0 if non-zero.
     case groups(Int, threadsPerGroup: Int, threadgroupMemory: Int = 0)
+    /// `dispatchThreadgroups` with a two-dimensional grid of threadgroups (the batch kernels: x is the row or head, y the batch tile or
+    /// item), each of `threadsPerGroup` threads in x.
+    case groups2D(width: Int, height: Int, threadsPerGroup: Int, threadgroupMemory: Int = 0)
 }
 
 /// One launch of a kernel or its twin. A launch is told whether to stay in bounds or to go past them, and keeps the buffers whose
@@ -193,6 +196,10 @@ final class TwinLaunch {
                 if memory > 0 { encoder.setThreadgroupMemoryLength(memory, index: 0) }
                 encoder.dispatchThreadgroups(
                     MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            case .groups2D(let width, let height, let threads, let memory):
+                if memory > 0 { encoder.setThreadgroupMemoryLength(memory, index: 0) }
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             }
         }
     }
@@ -222,12 +229,12 @@ enum TwinCases {
     static let extra = 64
     static let overshootBytes = extra * MemoryLayout<Float>.stride
 
-    private static func gaussian(_ count: Int, seed: UInt64) -> [Float] {
+    static func gaussian(_ count: Int, seed: UInt64) -> [Float] {
         var random = SplitMix64(seed: seed)
         return random.gaussianVector(count: count, scale: 1).map { Float($0) }
     }
 
-    private static let threads256 = MTLSize(width: 256, height: 1, depth: 1)
+    static let threads256 = MTLSize(width: 256, height: 1, depth: 1)
 
     /// The twins, one per kernel family. `embed_row_f16`, `embed_row_bf16`, `gemv_f16` and `gemv_bf16` are the f32 kernel with another
     /// element type and the same guard; `siblings` says which twin stands for them, and a test checks their guards are equal.
@@ -473,7 +480,7 @@ enum TwinCases {
 
     ]
 
-    static let all: [TwinCase] = denseCases + moeCases
+    static let all: [TwinCase] = denseCases + moeCases + batchCases
 
     /// The kernels of the library that a twin stands for without being a twin itself: the same guard, another element type.
     static let siblings: [String: String] = [
@@ -482,6 +489,16 @@ enum TwinCases {
         "gemv_f32_experts": "gemv_q8_0_experts", "gemv_f16_experts": "gemv_q8_0_experts",
         "gemv_bf16_experts": "gemv_q8_0_experts", "gemv_q4_0_experts": "gemv_q8_0_experts",
         "gemv_q4_0": "gemv_q8_0", "gemv_q6_K": "gemv_q8_0", "embed_row_q4_0": "embed_row_q8_0",
+        // M13: the batch kernels whose guard is the single-token kernel's text, and whose grid has the one new dimension (the batch),
+        // which is exact (`dispatchThreads` with the batch as the height) or covered by the twin of a sibling that has it.
+        "embed_row_f32_batch": "embed_row_f32", "embed_row_f16_batch": "embed_row_f32", "embed_row_bf16_batch": "embed_row_f32",
+        "embed_row_q8_0_batch": "embed_row_q8_0", "embed_row_q4_0_batch": "embed_row_q8_0",
+        "rope_norm_batch": "rope_norm", "rope_neox_batch": "rope_neox", "kv_append_batch": "kv_append",
+        "moe_combine_batch": "moe_combine", "moe_router_topk_batch": "moe_router_topk",
+        "gemv_f32_batch": "gemv_q8_0_batch", "gemv_f16_batch": "gemv_q8_0_batch", "gemv_bf16_batch": "gemv_q8_0_batch",
+        "gemv_q4_0_batch": "gemv_q8_0_batch", "gemv_q6_K_batch": "gemv_q8_0_batch",
+        "gemv_f32_experts_batch": "gemv_q8_0_experts_batch", "gemv_f16_experts_batch": "gemv_q8_0_experts_batch",
+        "gemv_bf16_experts_batch": "gemv_q8_0_experts_batch", "gemv_q4_0_experts_batch": "gemv_q8_0_experts_batch",
     ]
 
     /// What rope_norm (adjacent features) or rope_neox (features half a head apart) must give on the shape of `ropeLaunch`.

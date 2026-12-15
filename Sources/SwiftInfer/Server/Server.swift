@@ -1,8 +1,8 @@
 // The HTTP server: listen, accept, one thread per connection, route, log (plan 7.11, D10, D13, R15).
 //
 // The listener binds loopback unless the caller says otherwise. Every request is one connection (`Connection: close`); a
-// connection thread parses and validates without the engine lock, and only the generation takes it. Logging is one line per
-// request and never the body, unless `--log-bodies` is given.
+// connection thread parses and validates on its own, and only the generation goes to the engine, which batches the requests that
+// are running together (M13). Logging is one line per request and never the body, unless `--log-bodies` is given.
 
 import Foundation
 
@@ -13,7 +13,14 @@ public struct ServeOptions: Sendable {
     public var modelName: String?
     public var preset: ChatPreset?
     public var backend: BackendKind = .metal
+    /// Positions per request (one slot's cache). nil: the model's context, at most what the backend can run.
     public var contextLength: Int?
+    /// How many requests run at once, each in a KV cache slot of `contextLength` positions (M13). nil: `EngineHost.defaultSlots`.
+    public var slots: Int?
+    /// The most tokens one forward pass takes (M13). nil: 32, or the number of slots if that is more.
+    public var batchTokens: Int?
+    /// The most prompt tokens of one request in one forward pass: a longer prompt is prefilled in chunks beside the others' decoding.
+    public var prefillChunk = SchedulerConfiguration().prefillChunk
     public var sampling = SamplingParams()
     public var maxTokens = 512
     public var logBodies = false
@@ -106,8 +113,10 @@ public final class Server: @unchecked Sendable {
     public func run(ready: ((UInt16) -> Void)? = nil) throws {
         let listener = try Socket.listen(host: options.host, port: options.port)
         ready?(listener.port)
+        let info = engine.info
         FileHandle.standardError.write(Data(
-            "swiftinfer serve: \(engine.info.modelName) on http://\(options.host):\(listener.port), \(engine.info.backend), context \(engine.info.contextLength)\n".utf8))
+            ("swiftinfer serve: \(info.modelName) on http://\(options.host):\(listener.port), \(info.backend), "
+             + "\(info.slots) slot\(info.slots == 1 ? "" : "s") of \(info.contextLength) positions, KV cache \(formatByteCount(info.kvCacheBytes))\n").utf8))
         while true {
             let client = try listener.accept()
             client.setTimeout(seconds: 15, forWriting: false)

@@ -3,13 +3,11 @@
 //
 // W is bound at the first byte of its tensor, in the format of the file (plan D2 and C1): `rows` rows of `columns` weights,
 // the columns contiguous. One simdgroup (32 lanes) computes one output row, and a threadgroup holds four simdgroups, so the
-// host dispatches ceil(rows / 4) threadgroups of 128 threads. A simdgroup that has no row returns as a whole, so `simd_sum`
-// is never called by only some of its lanes.
+// host dispatches ceil(rows / 4) threadgroups of 128 threads (`GEMV_ROWS_PER_GROUP`, in Common.metal). A simdgroup that has no
+// row returns as a whole, so `simd_sum` is never called by only some of its lanes.
 //
 // This is the readable baseline: lane `l` reads weight `l` of every 32-weight step and the lanes are added with `simd_sum`.
 // M9 measures it against the memory roofline and tunes it (vector loads, several rows per simdgroup).
-
-constant uint GEMV_ROWS_PER_GROUP = 4;
 
 kernel void gemv_f32(device const float *weights [[buffer(0)]],
                      device const float *x       [[buffer(1)]],

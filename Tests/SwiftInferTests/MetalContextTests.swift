@@ -82,6 +82,24 @@ struct MetalContextTests {
         #expect(throws: MetalError.self) { try context.pipeline("no_such_kernel") }
     }
 
+    @Test("a pipeline built with a function constant is cached per value, and a missing kernel is still the typed error")
+    func constantPipelines() throws {
+        let context = try MetalContext()
+        let one = try context.pipeline("gemv_q8_0_batch", constant: 1)
+        let two = try context.pipeline("gemv_q8_0_batch", constant: 2)
+        let repeatOne = try context.pipeline("gemv_q8_0_batch", constant: 1)
+        let plain = try context.pipeline("gemv_q8_0_batch")
+        #expect(one !== two, "two values of the constant are two pipelines")
+        #expect(repeatOne === one, "one value is built once")
+        #expect(plain !== one, "the pipeline without a constant is its own")
+        let error = #expect(throws: MetalError.self) { try context.pipeline("no_such_kernel", constant: 1) }
+        guard case .functionMissing(let name)? = error else {
+            Issue.record("wrong error: \(String(describing: error))")
+            return
+        }
+        #expect(name == "no_such_kernel")
+    }
+
     @Test("the device report matches what the plan recorded")
     func deviceReportIsSane() throws {
         let report = try MetalContext().deviceReport()

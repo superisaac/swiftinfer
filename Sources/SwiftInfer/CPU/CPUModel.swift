@@ -51,7 +51,13 @@ public struct CPUModel: DecoderBackend {
     /// Runs one token, and hands every named intermediate to `capture` in the order it is computed (`CaptureName` lists them).
     /// This is the oracle side of the per-layer comparison with the Metal model (course P042); the logits are the same with or
     /// without a closure.
-    public mutating func step(token: Int, position: Int, capture: CaptureHandler?) throws -> [Float] {
+    ///
+    /// `computeLogits: false` runs the layers, fills the cache, and stops before the output head: the result is empty. A prompt
+    /// token that nobody samples from does not need the biggest matrix of the model (M13: `CPUBatchModel` uses it for the tokens of a
+    /// prefill chunk that are not the last).
+    public mutating func step(
+        token: Int, position: Int, capture: CaptureHandler? = nil, computeLogits: Bool = true
+    ) throws -> [Float] {
         let config = weights.config
         let file = weights.file
         /// The name is only built when somebody is listening.
@@ -122,6 +128,7 @@ public struct CPUModel: DecoderBackend {
                 note(CaptureName.layerOutput(index), residual)
             }
 
+            guard computeLogits else { return [] }
             let finalInput = cpuRMSNorm(residual, weight: weights.outputNorm, epsilon: config.rmsEpsilon)
             note(CaptureName.finalNorm, finalInput)
             let logits = try cpuGEMV(weights.outputProjection, in: file, x: finalInput)

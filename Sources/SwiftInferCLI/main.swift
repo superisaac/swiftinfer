@@ -35,10 +35,17 @@ Usage:
                                     --special        write control tokens into the output
                                     --backend        cpu (the default) is the readable reference; metal runs on the GPU
   swiftinfer serve FILE [--host 127.0.0.1] [--port 8080] [--backend cpu|metal] [--preset smollm2|olmoe]
-                      [--ctx N] [--model-name NAME] [--api-key KEY] [--temp T] [--top-k K] [--top-p P]
-                      [--max-tokens N] [--max-body BYTES] [--log-bodies]
+                      [--ctx N] [--slots N] [--batch-tokens N] [--prefill-chunk N] [--model-name NAME] [--api-key KEY]
+                      [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--max-body BYTES] [--log-bodies]
                                     An OpenAI-compatible HTTP server: GET /v1/models, POST /v1/chat/completions and
                                     POST /v1/responses, JSON or SSE. Loopback by default; no TLS.
+                                    Requests that arrive together run together: each takes a KV cache slot, and every
+                                    forward pass advances all running requests (continuous batching, plan 7.12).
+                                    --ctx N            positions per request (default: the model's context, at most 4096 on Metal)
+                                    --slots N          requests that run at once (default 4 on Metal, 1 on the CPU); more wait
+                                                       in a queue. Each slot reserves --ctx positions of KV cache.
+                                    --batch-tokens N   tokens per forward pass (default 32, or the slots if more)
+                                    --prefill-chunk N  prompt tokens of one request per forward pass (default 16)
   swiftinfer chat FILE [--preset smollm2|olmoe] [--max-tokens N] [--backend cpu|metal] [--temp T] [--top-k K]
                       [--top-p P] [--seed S] [--ctx N] [--no-kv-cache]
                                     A conversation on standard input and output: each line is a user message, the reply goes to
@@ -50,13 +57,18 @@ Usage:
                                     first N tokens (default 8) of a prompt through both models, every named intermediate
                                     compared in order; a mismatch names the first kernel that is wrong. Exit status 1 on failure.
   swiftinfer bench FILE [--prompt TEXT] [--tokens N] [--backend metal|cpu] [--ctx N] [--kv-layout headMajor|tokenMajor]
-                      [--ablation] [--ablation-sizes 64,256,1024]
+                      [--ablation] [--ablation-sizes 64,256,1024] [--batch 1,2,4,8,16] [--prefill-tokens N]
                                     How fast the model decodes: the prompt, then N greedy tokens (default 128), run twice.
                                     Every figure is labeled measured or modeled; the Metal run is also compared with the CPU
                                     model on the first prompt tokens. Use a release build for numbers you want to quote.
                                     --kv-layout compares the two KV cache orders (plan P024).
                                     --ablation prints one cached step against one full recompute at each size instead,
                                     the O(T) versus O(T²) table (M6, plan 7.6).
+                                    --batch prints the tokens per second of B sequences decoding in one forward pass, for each
+                                    B in the list, against the single-token step, checks that every sequence generates what it
+                                    generates alone, and times prefill in chunks (M13, plan 7.12). --prompt is the first
+                                    sequence's prompt, --tokens the tokens each generates (default 64 here), and
+                                    --prefill-tokens the prompt length of the prefill section (default 128, 0 to skip it).
   swiftinfer metal-info [--quick]   GPU limits, runtime shader compile, memory bandwidth, dispatch cost
   swiftinfer roofline [--rows N] [--columns N] [--format q8_0|q4_0|f32] [--repetitions N]
                                     One large GEMV many times, against the streaming-read probe (M9a's measurement)
@@ -266,6 +278,9 @@ case "serve":
             }
             options.backend = kind
         case "--ctx": options.contextLength = reader.integer(for: argument)
+        case "--slots": options.slots = reader.integer(for: argument)
+        case "--batch-tokens": options.batchTokens = reader.integer(for: argument)
+        case "--prefill-chunk": options.prefillChunk = reader.integer(for: argument)
         case "--temp": options.sampling.temperature = reader.number(for: argument)
         case "--top-k":
             let value = reader.integer(for: argument); options.sampling.topK = value == 0 ? nil : value
@@ -282,7 +297,8 @@ case "serve":
     guard let path else { fail("serve needs a GGUF file: swiftinfer serve FILE") }
     do {
         let engine = try EngineHost(path: path, backend: options.backend, contextLength: options.contextLength,
-                                    preset: options.preset, modelName: options.modelName, defaultMaxTokens: options.maxTokens)
+                                    preset: options.preset, modelName: options.modelName, defaultMaxTokens: options.maxTokens,
+                                    slots: options.slots, batchTokens: options.batchTokens, prefillChunk: options.prefillChunk)
         try Server(engine: engine, options: options).run()
     } catch {
         fail("\(error)")
@@ -365,17 +381,33 @@ case "bench":
     var options = BenchOptions()
     var ablation = AblationOptions()
     var runAblationReport = false
+    var batch = BatchBenchOptions()
+    var runBatchReport = false
     while let argument = reader.next() {
         switch argument {
         case "--prompt":
             let value = reader.value(for: argument)
             options.prompt = value
             ablation.prompt = value
+            batch.prompt = value
         case "--tokens":
             let value = reader.integer(for: argument)
             options.decodeTokens = value
             ablation.sizes = [value]
-        case "--ctx": options.contextLength = reader.integer(for: argument)
+            batch.decodeTokens = value
+        case "--ctx":
+            let value = reader.integer(for: argument)
+            options.contextLength = value
+            batch.contextLength = value
+        case "--batch":
+            let text = reader.value(for: argument)
+            let sizes = text.split(separator: ",").map { Int($0) ?? -1 }
+            guard !sizes.isEmpty, sizes.allSatisfy({ $0 >= 1 }) else {
+                fail("--batch wants batch sizes of 1 or more separated by commas, but got '\(text)'.")
+            }
+            batch.batchSizes = sizes
+            runBatchReport = true
+        case "--prefill-tokens": batch.prefillTokens = reader.integer(for: argument)
         case "--kv-layout":
             let name = reader.value(for: argument)
             guard let style = KVLayoutStyle(rawValue: name) else {
@@ -399,6 +431,7 @@ case "bench":
             }
             options.backend = kind
             ablation.backend = kind
+            batch.backend = kind
         case _ where argument.hasPrefix("--"): fail("unknown option '\(argument)' for bench. Run 'swiftinfer help'.")
         default:
             if path != nil { fail("bench takes one file, but got '\(path!)' and '\(argument)'.") }
@@ -406,8 +439,13 @@ case "bench":
         }
     }
     guard let path else { fail("bench needs a GGUF file: swiftinfer bench FILE") }
+    if runBatchReport && runAblationReport { fail("--batch and --ablation are two different reports: give one of them.") }
     do {
-        print(try runAblationReport ? runAblation(path: path, options: ablation) : runBench(path: path, options: options), terminator: "")
+        if runBatchReport {
+            print(try runBatchBench(path: path, options: batch), terminator: "")
+        } else {
+            print(try runAblationReport ? runAblation(path: path, options: ablation) : runBench(path: path, options: options), terminator: "")
+        }
     } catch {
         fail("\(error)")
     }

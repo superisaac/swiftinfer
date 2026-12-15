@@ -12,6 +12,9 @@
 //
 // The CPU model is the oracle: the tests run both on the same weights and compare every named intermediate, in order
 // (`Captures.swift`), so a disagreement is reported at the first kernel where it starts (course P042).
+//
+// M13 adds a second way in, `stepBatch` (MetalModel+Batch.swift): many tokens of many sequences in one forward pass, each sequence
+// in its own KV cache slot. `step` is unchanged and works on slot 0; the batch path is checked against it, bit for bit.
 
 import Foundation
 import Metal
@@ -28,7 +31,7 @@ public struct StepTiming: Sendable {
 
 public final class MetalModel: DecoderBackend {
     /// The bindings of one block's tensors.
-    private struct BoundLayer {
+    struct BoundLayer {
         let attentionNorm, query, key, value, output, feedForwardNorm: WeightBinding
         let queryNorm, keyNorm: WeightBinding?
         let dense: (gate: WeightBinding, up: WeightBinding, down: WeightBinding)?
@@ -44,24 +47,36 @@ public final class MetalModel: DecoderBackend {
     public let pipelineSeconds: Double
     public let weightBufferSeconds: Double
     /// The timing of the last completed step.
-    public private(set) var lastStepTiming: StepTiming?
+    public internal(set) var lastStepTiming: StepTiming?
     /// `--trace-moe`: called after the step's command buffer has completed, with each layer's route. nil: no readback.
     public var onMoE: ((MoERoute) -> Void)?
     /// How many kernels the last completed step dispatched: the embedding, 16 per layer and the final norm and output matrix, so
     /// 1 + 16 * 30 + 2 = 483 for SmolLM2 (the plan's section 10 guessed about 425).
-    public private(set) var lastDispatchCount = 0
+    public internal(set) var lastDispatchCount = 0
 
-    private let kernels: KernelSet
-    private let layers: [BoundLayer]
-    private let embedding: WeightBinding
-    private let outputNorm: WeightBinding
-    private let head: WeightBinding
+    let kernels: KernelSet
+    let layers: [BoundLayer]
+    let embedding: WeightBinding
+    let outputNorm: WeightBinding
+    let head: WeightBinding
+    /// The most tokens one `stepBatch` takes: the rows of the batch scratch buffers.
+    public let maxBatch: Int
+    /// Allocated by the first batch step, so a model that only ever runs one sequence pays nothing for the batch path.
+    var batchScratch: BatchScratch?
 
     /// - Parameter capacity: how many positions the cache reserves. At most `StepEncoder.maximumContext`.
     /// - Parameter context: an existing GPU context to share. nil: a new one is made.
     /// - Parameter layoutStyle: head-major (the default) or token-major; M6's experiment measures both (plan P024).
-    public init(weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor) throws {
+    /// - Parameter slots: how many independent sequences the cache holds, `capacity` positions each (M13). `step` uses slot 0.
+    /// - Parameter maxBatch: the most tokens one `stepBatch` takes.
+    public init(
+        weights: ModelWeights, capacity: Int, context: MetalContext? = nil, layoutStyle: KVLayoutStyle = .headMajor,
+        slots: Int = 1, maxBatch: Int = 16
+    ) throws {
         let config = weights.config
+        guard maxBatch >= 1 else {
+            throw MetalError.invalidArgument("the batch size is \(maxBatch), but it must be at least 1")
+        }
         guard weights.tokenEmbedding.type.hasEmbedKernel else {
             throw MetalError.unsupported(
                 "tensor token_embd.weight: the Metal backend has no embedding-row kernel for \(weights.tokenEmbedding.type.name)")
@@ -117,8 +132,9 @@ public final class MetalModel: DecoderBackend {
         self.cache = try MetalKVCache(
             layout: try KVLayout(
                 layerCount: config.blockCount, headCount: config.headCountKV, headDimension: config.headDimension,
-                capacity: capacity, style: layoutStyle),
+                capacity: capacity, slotCount: slots, style: layoutStyle),
             context: context)
+        self.maxBatch = maxBatch
         self.scratch = try ScratchBuffers(plan: ScratchPlan(config: config, vocabulary: weights.vocabularySize), context: context)
         self.embedding = try bound(weights.tokenEmbedding)
         self.outputNorm = try norm("output_norm.weight")

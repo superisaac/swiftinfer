@@ -15,12 +15,23 @@
 public struct TrafficModel: Sendable {
     /// Bytes of weights one step reads.
     public let weightBytes: Int
+    /// Of `weightBytes`, the bytes that belong to the experts one token was routed to (0 for a dense model). Every token reads its own
+    /// experts, so a batch does not share them (M13); everything else in `weightBytes` is read by every token.
+    public let expertBytes: Int
     /// What each cached position adds to the bytes of a step: keys and values of every layer, in Float32.
     public let kvBytesPerPosition: Int
 
     /// The bytes one step reads when `contextLength` positions are cached (the new one included).
     public func bytesPerToken(contextLength: Int) -> Int {
         weightBytes + kvBytesPerPosition * contextLength
+    }
+
+    /// The bytes one forward pass of `batch` sequences reads, as the batch kernels read them (M13, plan 7.12): the weights that every token
+    /// needs are read once per tile of `tile` tokens (a pass of nine tokens with a tile of eight reads them twice), each token reads its own
+    /// experts (the batch kernels do not group tokens by expert), and each sequence reads its own `contextLength` cached positions.
+    public func bytesPerBatchStep(batch: Int, contextLength: Int, tile: Int) -> Int {
+        let tiles = (batch + tile - 1) / tile
+        return (weightBytes - expertBytes) * tiles + batch * (expertBytes + kvBytesPerPosition * contextLength)
     }
 
     /// Bytes read from the KV cache by the steps at `positions`: each step reads the keys and values of every visible position,
@@ -39,6 +50,7 @@ public struct TrafficModel: Sendable {
     init(weights: ModelWeights) {
         let config = weights.config
         var total = 0
+        var experts = 0
         for layer in weights.layers {
             for matrix in [layer.query, layer.key, layer.value, layer.output] { total += matrix.byteCount }
             total += (layer.attentionNorm.count + layer.feedForwardNorm.count) * MemoryLayout<Float>.stride
@@ -51,12 +63,14 @@ public struct TrafficModel: Sendable {
                 total += moe.router.byteCount
                 let expertBytes = moe.gateExperts.byteCount + moe.upExperts.byteCount + moe.downExperts.byteCount
                 total += expertBytes * config.expertUsedCount / config.expertCount
+                experts += expertBytes * config.expertUsedCount / config.expertCount
             }
         }
         total += weights.outputNorm.count * MemoryLayout<Float>.stride
         total += weights.outputProjection.byteCount
         total += weights.tokenEmbedding.rowByteCount
         weightBytes = total
+        expertBytes = experts
         kvBytesPerPosition = 2 * config.blockCount * config.headCountKV * config.headDimension * KVLayout.bytesPerElement
     }
 }

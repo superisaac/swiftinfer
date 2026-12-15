@@ -52,7 +52,7 @@ if (( validate )); then
         arguments+=(--filter Metal)
         # With the default filter the twin tests run, and every one of them must have been reported. The floor is the number of
         # twin kernels today; it is raised when a kernel family is added.
-        min_twins=14
+        min_twins=19
     fi
 fi
 

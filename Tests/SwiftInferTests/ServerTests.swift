@@ -2,7 +2,8 @@
 //
 // These run a real EngineHost on the CPU oracle, so they skip visibly without the SmolLM2 file. The parser, the parameter policy
 // and the stop matcher have their own hermetic tests. No socket is opened here: the router is driven through BufferedResponder,
-// which is the same code the network path uses.
+// which is the same code the network path uses. M13 adds the connections that arrive together: the engine host batches them, and
+// each must still get the reply it would get alone (the host's own mechanics are in EngineHostTests).
 
 import Foundation
 import Testing
@@ -11,9 +12,9 @@ import Testing
 @Suite("M11/M12 · server router, Chat Completions and Responses",
        .enabled(if: ModelFiles.isFull(.smolLM2Q8), ModelFiles.fullHint(.smolLM2Q8)))
 struct ServerTests {
-    private static func engine() throws -> EngineHost {
+    private static func engine(slots: Int? = nil) throws -> EngineHost {
         let url = try #require(ModelFiles.fullURL(for: .smolLM2Q8))
-        return try EngineHost(path: url.path, backend: .cpu, contextLength: 256, preset: .smollm2, modelName: "test-model")
+        return try EngineHost(path: url.path, backend: .cpu, contextLength: 256, preset: .smollm2, modelName: "test-model", slots: slots)
     }
 
     private static func server(_ engine: EngineHost, apiKey: String? = nil) -> Server {
@@ -35,6 +36,20 @@ struct ServerTests {
         if includeUsage { body["stream_options"] = ["include_usage": true] }
         for (key, value) in extra { body[key] = value }
         return body
+    }
+
+    /// One non-streamed chat turn: the reply, why it ended, and how many tokens it took.
+    private static func reply(
+        _ server: Server, _ question: String, max: Int = 6, extra: [String: Any] = [:]
+    ) throws -> (text: String, finish: String?, completionTokens: Int) {
+        let responder = BufferedResponder()
+        let body = chatBody([["role": "user", "content": question]], max: max, extra: extra)
+        server.handle(try request(body, path: "/v1/chat/completions"), responder: responder)
+        guard responder.status == 200 else { throw APIError.internalError("status \(responder.status ?? 0)") }
+        let choice = try #require((responder.json?["choices"] as? [[String: Any]])?.first)
+        let text = try #require((choice["message"] as? [String: Any])?["content"] as? String)
+        let usage = try #require(responder.json?["usage"] as? [String: Any])
+        return (text, choice["finish_reason"] as? String, usage["completion_tokens"] as? Int ?? -1)
     }
 
     @Test("GET /v1/models returns the one model, and an unknown path is 404 while a wrong method is 405")
@@ -233,6 +248,37 @@ struct ServerTests {
         responder.failAfterEvents = 1
         server.handle(try Self.request(body, path: "/v1/chat/completions"), responder: responder)
         #expect(responder.events.count == 1)
+    }
+
+    @Test("connections that arrive together are served together, and each gets the reply it would get alone")
+    func concurrentConnections() throws {
+        let questions = ["Name a primary color.", "What is two plus two?", "Say hello.", "Name a planet."]
+        let alone = Self.server(try Self.engine())                          // one slot: the requests of the old server, one at a time
+        let expected = try questions.map { try Self.reply(alone, $0).text }
+        #expect(expected.allSatisfy { !$0.isEmpty } && Set(expected).count == questions.count, "the replies differ, so a mix-up would show: \(expected)")
+
+        let engine = try Self.engine(slots: 3)                              // three slots for four connections: one waits in the queue
+        let together = Self.server(engine)
+        let workers = questions.map { question in Worker { try Self.reply(together, question).text } }
+        for (index, worker) in workers.enumerated() {
+            let outcome = try #require(worker.outcome(within: 120), "connection \(index) did not finish")
+            #expect(try outcome.get() == expected[index], "connection \(index)")
+        }
+        #expect(engine.statistics.submitted == questions.count)
+    }
+
+    @Test("a stop string ends the generation at its first match: the text before it, finish_reason stop, fewer tokens than the whole reply")
+    func stopString() throws {
+        let server = Self.server(try Self.engine(slots: 2))
+        let full = try Self.reply(server, "Name a primary color.", max: 16)
+        let characters = Array(full.text)
+        try #require(characters.count >= 6, "the reply is long enough to choose a stop from: '\(full.text)'")
+        let stop = String(characters[3..<5])
+        let cut = try Self.reply(server, "Name a primary color.", max: 16, extra: ["stop": [stop]])
+        let first = try #require(full.text.range(of: stop))
+        #expect(cut.text == String(full.text[..<first.lowerBound]), "'\(cut.text)' is the reply '\(full.text)' before '\(stop)'")
+        #expect(cut.finish == "stop")
+        #expect(cut.completionTokens <= full.completionTokens)
     }
 
     @Test("previous_response_id is a 400, because this server is stateless (D-12)")
